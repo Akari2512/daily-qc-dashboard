@@ -1,3 +1,4 @@
+import argparse
 from datetime import datetime
 import glob
 import json
@@ -13,7 +14,9 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
 load_dotenv()
 
@@ -21,6 +24,7 @@ DEFAULT_DB_USER = os.getenv("DB_USER")
 DEFAULT_DB_PASS = os.getenv("DB_PASS")
 CLIENTS_FILE = "clients.json"
 SNAPSHOT_DIR = "snapshots"
+STAGING_DIR = os.path.join(SNAPSHOT_DIR, "staging")
 LATEST_CACHE_FILE = "qc_local_cache.duckdb"
 QUERY_DIR = "queries"
 
@@ -30,16 +34,7 @@ MAX_RETENTION_DAYS = 7
 MAX_SNAPSHOT_FILES = 10
 CHUNK_SIZE = 1000
 MAX_RETRIES = 5
-RETRY_DELAY = 5
-
-if not DEFAULT_DB_USER or not DEFAULT_DB_PASS:
-    raise ValueError("❌ Thiếu DB_USER hoặc DB_PASS trong file .env!")
-
-if not os.path.exists(CLIENTS_FILE):
-    raise FileNotFoundError(f"❌ Không tìm thấy file {CLIENTS_FILE}.")
-
-with open(CLIENTS_FILE, "r", encoding="utf-8") as f:
-    clients = json.load(f)
+RETRY_DELAY = 100
 
 SQL_FILES = {
     "raw": "raw.sql",
@@ -53,7 +48,16 @@ SQL_FILES = {
 }
 
 
+def load_clients():
+    """Tải danh sách cấu hình clients từ clients.json"""
+    if not os.path.exists(CLIENTS_FILE):
+        raise FileNotFoundError(f"❌ Không tìm thấy file {CLIENTS_FILE}.")
+    with open(CLIENTS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def get_seller_mapping_for_client(company_name):
+    """Đọc file mapping active seller từ thư mục clients/"""
     if not os.path.exists(CLIENTS_SELLER_DIR):
         return {}
 
@@ -104,6 +108,7 @@ def get_seller_mapping_for_client(company_name):
 
 
 def apply_retention_policy():
+    """Áp dụng chính sách lưu trữ snapshots DuckDB (giữ tối đa 7 ngày và 10 file)"""
     if not os.path.exists(SNAPSHOT_DIR):
         return
     now_ts = time.time()
@@ -128,6 +133,26 @@ def apply_retention_policy():
             os.remove(oldest_fpath)
         except Exception as e:
             print(f"⚠️ Lỗi xóa file {oldest_fpath}: {e}", flush=True)
+
+
+def apply_staging_parquet_retention():
+    """
+    Dọn dẹp các file staging parquet cũ hơn MAX_RETENTION_DAYS (7 ngày)
+    để lưu trữ lịch sử an toàn mà không làm đầy bộ nhớ ổ đĩa.
+    """
+    if not os.path.exists(STAGING_DIR):
+        return
+    now_ts = time.time()
+    for root, dirs, files in os.walk(STAGING_DIR):
+        for f in files:
+            if f.endswith(".parquet") or f.endswith(".tmp"):
+                fpath = os.path.join(root, f)
+                age_days = (now_ts - os.path.getmtime(fpath)) / (24 * 3600)
+                if age_days > MAX_RETENTION_DAYS:
+                    try:
+                        os.remove(fpath)
+                    except Exception as e:
+                        print(f"⚠️ Lỗi xóa file staging cũ {fpath}: {e}", flush=True)
 
 
 def execute_query_with_retry(engine, sql_text, company_name, query_key):
@@ -158,199 +183,327 @@ def execute_query_with_retry(engine, sql_text, company_name, query_key):
     return pd.DataFrame()
 
 
-def fetch_all_clients_data():
-    all_dfs = []
-    start_all = time.time()
+def calculate_qc_status(row):
+    """Đánh giá trạng thái QC dựa trên giá trị thu thập và benchmark"""
+    rv = row['raw_val']
+    cv = row['collected_val']
+    r_zero = pd.isna(rv) or rv <= 0
+    c_zero = pd.isna(cv) or cv <= 0
 
-    for client in clients:
-        company_name = client["company_name"]
-        host = client["db_host"]
-        port = client.get("db_port", 5432)
-        dbname = client["db_name"]
-        db_user = client.get("db_user", DEFAULT_DB_USER)
-        db_pass = client.get("db_pass", DEFAULT_DB_PASS)
-
-        print(f"\n🔄 Đang kết nối Client: [{company_name}]...", flush=True)
-
-        seller_mapping = get_seller_mapping_for_client(company_name)
-        active_sellers = list(seller_mapping.keys())
-
-        if active_sellers:
-            print(f"  📌 Đã áp dụng bộ lọc: {len(active_sellers)} active sellers từ CSV", flush=True)
+    if r_zero and c_zero:
+        return 'NO_DATA'
+    elif (pd.isna(rv) or rv <= 0) and (not pd.isna(cv) and cv > 0):
+        return 'HAS_DATA'
+    elif (not pd.isna(rv) and rv > 0) and (pd.isna(cv) or cv <= 0):
+        return 'HAS_DATA'
+    elif not pd.isna(rv) and rv > 0 and not pd.isna(cv) and cv > 0:
+        ratio = cv / rv
+        if 0.95 <= ratio <= 1.05:
+            return 'GOOD'
         else:
-            print("  ℹ️ Không tìm thấy file CSV active sellers, lấy tất cả sellers.", flush=True)
+            return 'CRITICAL'
+    return 'CRITICAL'
 
-        try:
-            connection_url = URL.create(
-                drivername="postgresql+psycopg2",
-                username=db_user,
-                password=db_pass,
-                host=host,
-                port=int(port),
-                database=dbname,
-            )
-            engine = create_engine(connection_url, connect_args={"connect_timeout": 15})
 
-            dfs_dict = {}
-            for key, filename in SQL_FILES.items():
-                file_path = os.path.join(QUERY_DIR, filename)
-                if not os.path.exists(file_path):
-                    raise FileNotFoundError(f"❌ Không tìm thấy file query: {file_path}")
+def fetch_single_client(company_name, client_info=None):
+    """
+    Trích xuất dữ liệu QC cho 1 client duy nhất và lưu vào file staging Parquet.
+    KHÔNG ghi đè file cũ: Mỗi lần chạy tạo 1 file Parquet mới có timestamp trong thư mục
+    snapshots/staging/{company_name}/ để bảo toàn lịch sử trích xuất.
+    """
+    if not DEFAULT_DB_USER or not DEFAULT_DB_PASS:
+        raise ValueError("❌ Thiếu DB_USER hoặc DB_PASS trong file .env!")
 
-                with open(file_path, "r", encoding="utf-8") as f:
-                    sql_content = f.read()
+    if not client_info:
+        clients = load_clients()
+        matched = [c for c in clients if c["company_name"].strip().lower() == company_name.strip().lower()]
+        if not matched:
+            raise ValueError(f"❌ Không tìm thấy cấu hình cho client '{company_name}' trong {CLIENTS_FILE}")
+        client_info = matched[0]
 
-                final_sql = sql_content.replace(":company_name", f"'{company_name}'")
+    company_name = client_info["company_name"]
+    host = client_info["db_host"]
+    port = client_info.get("db_port", 5432)
+    dbname = client_info["db_name"]
+    db_user = client_info.get("db_user", DEFAULT_DB_USER)
+    db_pass = client_info.get("db_pass", DEFAULT_DB_PASS)
 
-                print(f"  📥 Đang tải dữ liệu [{key}]...", flush=True)
-                dfs_dict[key] = execute_query_with_retry(engine, final_sql, company_name, key)
+    print(f"\n🔄 Đang kết nối Client: [{company_name}]...", flush=True)
 
-            df_raw = dfs_dict["raw"]
-            df_api = dfs_dict["api"]
-            df_sales_sku = dfs_dict["sales_sku"]
-            df_traffic_sku = dfs_dict["traffic_sku"]
-            df_visitor_sku = dfs_dict["visitor_sku"]
-            df_sales_seller = dfs_dict["sales_seller"]
-            df_traffic_seller = dfs_dict["traffic_seller"]
-            df_visitor_seller = dfs_dict["visitor_seller"]
+    seller_mapping = get_seller_mapping_for_client(company_name)
+    active_sellers = list(seller_mapping.keys())
 
-            key_frames = [
-                df_raw[['company_seller_used_id', 'day']] if not df_raw.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_api[['company_seller_used_id', 'day']] if not df_api.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_sales_sku[['company_seller_used_id', 'day']] if not df_sales_sku.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_traffic_sku[['company_seller_used_id', 'day']] if not df_traffic_sku.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_visitor_sku[['company_seller_used_id', 'day']] if not df_visitor_sku.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_sales_seller[['company_seller_used_id', 'day']] if not df_sales_seller.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_traffic_seller[['company_seller_used_id', 'day']] if not df_traffic_seller.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day']),
-                df_visitor_seller[['company_seller_used_id', 'day']] if not df_visitor_seller.empty else pd.DataFrame(
-                    columns=['company_seller_used_id', 'day'])
-            ]
+    if active_sellers:
+        print(f"  📌 Đã áp dụng bộ lọc: {len(active_sellers)} active sellers từ CSV", flush=True)
+    else:
+        print("  ℹ️ Không tìm thấy file CSV active sellers, lấy tất cả sellers.", flush=True)
 
-            all_keys = pd.concat(key_frames, ignore_index=True).drop_duplicates() if any(
-                not f.empty for f in key_frames) else pd.DataFrame(columns=['company_seller_used_id', 'day'])
+    try:
+        connection_url = URL.create(
+            drivername="postgresql+psycopg2",
+            username=db_user,
+            password=db_pass,
+            host=host,
+            port=int(port),
+            database=dbname,
+        )
+        engine = create_engine(connection_url, connect_args={"connect_timeout": 15})
 
-            # Lọc active sellers trực tiếp chuẩn xác
-            if active_sellers and not all_keys.empty:
-                all_keys = all_keys[all_keys['company_seller_used_id'].isin(active_sellers)]
+        dfs_dict = {}
+        for key, filename in SQL_FILES.items():
+            file_path = os.path.join(QUERY_DIR, filename)
+            if not os.path.exists(file_path):
+                raise FileNotFoundError(f"❌ Không tìm thấy file query: {file_path}")
 
-            if all_keys.empty:
-                print(f"  ⚠️ Không có dữ liệu cho Client [{company_name}].", flush=True)
-                continue
+            with open(file_path, "r", encoding="utf-8") as f:
+                sql_content = f.read()
 
-            merged = all_keys.copy()
-            for df_part in [df_raw, df_api, df_sales_sku, df_traffic_sku, df_visitor_sku, df_sales_seller,
-                            df_traffic_seller, df_visitor_seller]:
-                if not df_part.empty:
-                    merged = merged.merge(df_part, on=['company_seller_used_id', 'day'], how='left')
+            final_sql = sql_content.replace(":company_name", f"'{company_name}'")
 
-            unpivoted_list = [
-                merged[['company_seller_used_id', 'day']].assign(source='item', metric_name='Sales API V4 - Quantity',
-                                                                 collected_val=merged.get('api_v4_quantity'),
-                                                                 raw_val=merged.get('raw_quantity')),
-                merged[['company_seller_used_id', 'day']].assign(source='item', metric_name='Sales API V4 - Revenue',
-                                                                 collected_val=merged.get('api_v4_revenue'),
-                                                                 raw_val=merged.get('raw_revenue')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_sku_sales',
-                                                                 metric_name='Sales SKU - Quantity',
-                                                                 collected_val=merged.get('sku_quantity'),
-                                                                 raw_val=merged.get('raw_quantity')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_sku_sales',
-                                                                 metric_name='Sales SKU - Revenue',
-                                                                 collected_val=merged.get('sku_revenue'),
-                                                                 raw_val=merged.get('raw_revenue')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_seller_sales',
-                                                                 metric_name='Sales Seller - Quantity',
-                                                                 collected_val=merged.get('seller_quantity'),
-                                                                 raw_val=merged.get('raw_quantity')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_seller_sales',
-                                                                 metric_name='Sales Seller - Revenue',
-                                                                 collected_val=merged.get('seller_revenue'),
-                                                                 raw_val=merged.get('raw_revenue')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_sku_traffic',
-                                                                 metric_name='Traffic SKU - Page View',
-                                                                 collected_val=merged.get('pageview__sku'),
-                                                                 raw_val=merged.get('raw_pageview__sku')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_sku_traffic',
-                                                                 metric_name='Traffic SKU - Unique Visitor',
-                                                                 collected_val=merged.get('visitor_sku'), raw_val=None),
-                merged[['company_seller_used_id', 'day']].assign(source='export_seller_traffic',
-                                                                 metric_name='Traffic Seller - Page View',
-                                                                 collected_val=merged.get('pageview__seller'),
-                                                                 raw_val=merged.get('raw_pageview__seller')),
-                merged[['company_seller_used_id', 'day']].assign(source='export_seller_traffic',
-                                                                 metric_name='Traffic Seller - Unique Visitor',
-                                                                 collected_val=merged.get('visitor_seller'),
-                                                                 raw_val=merged.get('raw_visitor_seller')),
-            ]
-            df_unpivoted = pd.concat(unpivoted_list, ignore_index=True)
+            print(f"  📥 Đang tải dữ liệu [{key}]...", flush=True)
+            dfs_dict[key] = execute_query_with_retry(engine, final_sql, company_name, key)
 
-            df_unpivoted['company_name'] = company_name
-            df_unpivoted['accuracy_pct'] = df_unpivoted.apply(
-                lambda r: (r['collected_val'] / r['raw_val']) * 100 if pd.notna(r['raw_val']) and r[
-                    'raw_val'] > 0 and pd.notna(r['collected_val']) else None,
-                axis=1
-            )
+        df_raw = dfs_dict["raw"]
+        df_api = dfs_dict["api"]
+        df_sales_sku = dfs_dict["sales_sku"]
+        df_traffic_sku = dfs_dict["traffic_sku"]
+        df_visitor_sku = dfs_dict["visitor_sku"]
+        df_sales_seller = dfs_dict["sales_seller"]
+        df_traffic_seller = dfs_dict["traffic_seller"]
+        df_visitor_seller = dfs_dict["visitor_seller"]
 
-            def calculate_qc_status(row):
-                rv = row['raw_val']
-                cv = row['collected_val']
-                r_zero = pd.isna(rv) or rv <= 0
-                c_zero = pd.isna(cv) or cv <= 0
+        key_frames = [
+            df_raw[['company_seller_used_id', 'day']] if not df_raw.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_api[['company_seller_used_id', 'day']] if not df_api.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_sales_sku[['company_seller_used_id', 'day']] if not df_sales_sku.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_traffic_sku[['company_seller_used_id', 'day']] if not df_traffic_sku.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_visitor_sku[['company_seller_used_id', 'day']] if not df_visitor_sku.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_sales_seller[['company_seller_used_id', 'day']] if not df_sales_seller.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_traffic_seller[['company_seller_used_id', 'day']] if not df_traffic_seller.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day']),
+            df_visitor_seller[['company_seller_used_id', 'day']] if not df_visitor_seller.empty else pd.DataFrame(
+                columns=['company_seller_used_id', 'day'])
+        ]
 
-                if r_zero and c_zero:
-                    return 'NO_DATA'
-                elif (pd.isna(rv) or rv <= 0) and (not pd.isna(cv) and cv > 0):
-                    return 'HAS_DATA'
-                elif (not pd.isna(rv) and rv > 0) and (pd.isna(cv) or cv <= 0):
-                    return 'HAS_DATA'
-                elif not pd.isna(rv) and rv > 0 and not pd.isna(cv) and cv > 0:
-                    ratio = cv / rv
-                    if 0.95 <= ratio <= 1.05:
-                        return 'GOOD'
-                    else:
-                        return 'CRITICAL'
-                return 'CRITICAL'
+        all_keys = pd.concat(key_frames, ignore_index=True).drop_duplicates() if any(
+            not f.empty for f in key_frames) else pd.DataFrame(columns=['company_seller_used_id', 'day'])
 
-            df_unpivoted['qc_status'] = df_unpivoted.apply(calculate_qc_status, axis=1)
+        if active_sellers and not all_keys.empty:
+            all_keys = all_keys[all_keys['company_seller_used_id'].isin(active_sellers)]
 
-            final_client_df = df_unpivoted[[
-                'company_name', 'company_seller_used_id', 'day', 'source',
-                'metric_name', 'collected_val', 'raw_val', 'accuracy_pct', 'qc_status'
-            ]]
+        if all_keys.empty:
+            print(f"  ⚠️ Không có dữ liệu cho Client [{company_name}].", flush=True)
+            return pd.DataFrame()
 
-            final_client_df['seller_name'] = final_client_df['company_seller_used_id'].map(seller_mapping).fillna("")
-            all_dfs.append(final_client_df)
+        merged = all_keys.copy()
+        for df_part in [df_raw, df_api, df_sales_sku, df_traffic_sku, df_visitor_sku, df_sales_seller,
+                        df_traffic_seller, df_visitor_seller]:
+            if not df_part.empty:
+                merged = merged.merge(df_part, on=['company_seller_used_id', 'day'], how='left')
 
-        except Exception as e:
-            print(f"❌ Lỗi khi xử lý Client [{company_name}]: {e}", flush=True)
+        unpivoted_list = [
+            merged[['company_seller_used_id', 'day']].assign(source='item', metric_name='Sales API V4 - Quantity',
+                                                             collected_val=merged.get('api_v4_quantity'),
+                                                             raw_val=merged.get('raw_quantity')),
+            merged[['company_seller_used_id', 'day']].assign(source='item', metric_name='Sales API V4 - Revenue',
+                                                             collected_val=merged.get('api_v4_revenue'),
+                                                             raw_val=merged.get('raw_revenue')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_sku_sales',
+                                                             metric_name='Sales SKU - Quantity',
+                                                             collected_val=merged.get('sku_quantity'),
+                                                             raw_val=merged.get('raw_quantity')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_sku_sales',
+                                                             metric_name='Sales SKU - Revenue',
+                                                             collected_val=merged.get('sku_revenue'),
+                                                             raw_val=merged.get('raw_revenue')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_seller_sales',
+                                                             metric_name='Sales Seller - Quantity',
+                                                             collected_val=merged.get('seller_quantity'),
+                                                             raw_val=merged.get('raw_quantity')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_seller_sales',
+                                                             metric_name='Sales Seller - Revenue',
+                                                             collected_val=merged.get('seller_revenue'),
+                                                             raw_val=merged.get('raw_revenue')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_sku_traffic',
+                                                             metric_name='Traffic SKU - Page View',
+                                                             collected_val=merged.get('pageview__sku'),
+                                                             raw_val=merged.get('raw_pageview__sku')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_sku_traffic',
+                                                             metric_name='Traffic SKU - Unique Visitor',
+                                                             collected_val=merged.get('visitor_sku'), raw_val=None),
+            merged[['company_seller_used_id', 'day']].assign(source='export_seller_traffic',
+                                                             metric_name='Traffic Seller - Page View',
+                                                             collected_val=merged.get('pageview__seller'),
+                                                             raw_val=merged.get('raw_pageview__seller')),
+            merged[['company_seller_used_id', 'day']].assign(source='export_seller_traffic',
+                                                             metric_name='Traffic Seller - Unique Visitor',
+                                                             collected_val=merged.get('visitor_seller'),
+                                                             raw_val=merged.get('raw_visitor_seller')),
+        ]
+        df_unpivoted = pd.concat(unpivoted_list, ignore_index=True)
 
-    if not all_dfs:
-        print("\n⚠️ Không lấy được dữ liệu từ bất kỳ Client nào!", flush=True)
-        return
+        df_unpivoted['company_name'] = company_name
+        df_unpivoted['accuracy_pct'] = df_unpivoted.apply(
+            lambda r: (r['collected_val'] / r['raw_val']) * 100 if pd.notna(r['raw_val']) and r[
+                'raw_val'] > 0 and pd.notna(r['collected_val']) else None,
+            axis=1
+        )
 
-    final_df = pd.concat(all_dfs, ignore_index=True)
+        df_unpivoted['qc_status'] = df_unpivoted.apply(calculate_qc_status, axis=1)
+
+        final_client_df = df_unpivoted[[
+            'company_name', 'company_seller_used_id', 'day', 'source',
+            'metric_name', 'collected_val', 'raw_val', 'accuracy_pct', 'qc_status'
+        ]].copy()
+
+        final_client_df['seller_name'] = final_client_df['company_seller_used_id'].map(seller_mapping).fillna("")
+        final_client_df['extracted_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # Lưu vào staging Parquet theo từng client và timestamp (KHÔNG ghi đè, bảo toàn lịch sử)
+        safe_company_filename = "".join(c for c in company_name if c.isalnum() or c in ("-", "_")).rstrip()
+        client_dir = os.path.join(STAGING_DIR, safe_company_filename)
+        os.makedirs(client_dir, exist_ok=True)
+
+        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        staging_file = os.path.join(client_dir, f"{safe_company_filename}_{timestamp_str}.parquet")
+        temp_staging_file = f"{staging_file}.tmp"
+
+        final_client_df.to_parquet(temp_staging_file, index=False, engine="pyarrow")
+        os.replace(temp_staging_file, staging_file)
+        print(f"  💾 Đã lưu staging parquet mới (lưu lịch sử): {staging_file} ({len(final_client_df)} dòng)", flush=True)
+
+        return final_client_df
+
+    except Exception as e:
+        print(f"❌ Lỗi khi xử lý Client [{company_name}]: {e}", flush=True)
+        raise e
+
+
+def consolidate_staging_to_snapshot():
+    """
+    Tổng hợp file staging Parquet mới nhất của từng client trong snapshots/staging/ thành snapshot DuckDB
+    và cập nhật file qc_local_cache.duckdb chính một cách an toàn.
+    Không ghi đè các file parquet cũ, giữ lại toàn bộ lịch sử.
+    """
+    start_time = time.time()
+    if not os.path.exists(STAGING_DIR):
+        print(f"⚠️ Thư mục staging không tồn tại: {STAGING_DIR}", flush=True)
+        return False
+
+    latest_files = []
+
+    # 1. Quét theo thư mục con riêng biệt của từng client: snapshots/staging/{company}/*.parquet
+    for client_folder in os.listdir(STAGING_DIR):
+        folder_path = os.path.join(STAGING_DIR, client_folder)
+        if os.path.isdir(folder_path):
+            files = glob.glob(os.path.join(folder_path, "*.parquet"))
+            if files:
+                # Chọn file parquet có thời gian chỉnh sửa mới nhất
+                latest_f = max(files, key=os.path.getmtime)
+                latest_files.append(latest_f)
+
+    # 2. Hỗ trợ dự phòng quét file ở thư mục gốc snapshots/staging/*.parquet (nếu có)
+    root_files = glob.glob(os.path.join(STAGING_DIR, "*.parquet"))
+    for rf in root_files:
+        latest_files.append(rf)
+
+    if not latest_files:
+        print(f"⚠️ Không tìm thấy file staging parquet nào trong {STAGING_DIR}!", flush=True)
+        return False
+
+    print(
+        f"\n📦 Đang tổng hợp (consolidate) {len(latest_files)} file staging mới nhất từ các client vào DuckDB...",
+        flush=True
+    )
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     snapshot_path = os.path.join(SNAPSHOT_DIR, f"qc_cache_{timestamp_str}.duckdb")
 
+    formatted_paths = [p.replace("\\", "/") for p in latest_files]
+    file_list_sql = ", ".join(f"'{p}'" for p in formatted_paths)
+
     con = duckdb.connect(snapshot_path)
-    con.execute("CREATE OR REPLACE TABLE qc_accuracy_daily AS SELECT * FROM final_df")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE qc_accuracy_daily AS 
+        SELECT 
+            company_name, 
+            company_seller_used_id, 
+            day, 
+            source, 
+            metric_name, 
+            collected_val, 
+            raw_val, 
+            accuracy_pct, 
+            qc_status, 
+            seller_name
+        FROM read_parquet([{file_list_sql}])
+    """)
+    row_count = con.execute("SELECT count(*) FROM qc_accuracy_daily").fetchone()[0]
     con.close()
 
-    temp_latest_path = "qc_local_cache_temp.duckdb"
-    shutil.copy2(snapshot_path, temp_latest_path)
-    os.replace(temp_latest_path, LATEST_CACHE_FILE)
-    apply_retention_policy()
+    # Copy sang cache chính LATEST_CACHE_FILE
+    # Lưu ý: Trong Docker bind mount, nếu mount trực tiếp 1 file đơn lẻ thì os.replace() sẽ bị lỗi Errno 16 (Device or resource busy).
+    # shutil.copyfile() mở file và ghi trực tiếp vào inode mount point an toàn tuyệt đối.
+    try:
+        shutil.copyfile(snapshot_path, LATEST_CACHE_FILE)
+    except Exception as e:
+        print(f"⚠️ Không thể cập nhật {LATEST_CACHE_FILE}: {e}", flush=True)
 
-    print(f"\n🎉 Hoàn tất sync dữ liệu trong {time.time() - start_all:.2f}s!", flush=True)
+    apply_retention_policy()
+    apply_staging_parquet_retention()
+
+    print(
+        f"🎉 Hoàn tất consolidate {row_count} dòng dữ liệu vào {snapshot_path} và {LATEST_CACHE_FILE} trong {time.time() - start_time:.2f}s!",
+        flush=True
+    )
+    return True
+
+
+def fetch_all_clients_data():
+    """
+    Luồng tuần tự mặc định: fetch tất cả client và consolidate (tương thích 100% với Streamlit).
+    """
+    if not DEFAULT_DB_USER or not DEFAULT_DB_PASS:
+        raise ValueError("❌ Thiếu DB_USER hoặc DB_PASS trong file .env!")
+
+    start_all = time.time()
+    clients = load_clients()
+
+    for client in clients:
+        company_name = client["company_name"]
+        try:
+            fetch_single_client(company_name, client)
+        except Exception as e:
+            print(f"⚠️ Bỏ qua client [{company_name}] do lỗi: {e}", flush=True)
+
+    consolidate_staging_to_snapshot()
+    print(f"\n🎉 Hoàn tất toàn bộ chu trình sync trong {time.time() - start_all:.2f}s!", flush=True)
 
 
 if __name__ == "__main__":
-    fetch_all_clients_data()
+    parser = argparse.ArgumentParser(description="QC Data Ingestion & Ingestion Automation")
+    parser.add_argument(
+        "--client",
+        type=str,
+        help="Chỉ định tên company_name để fetch và lưu file staging parquet mới (không ghi đè file cũ)"
+    )
+    parser.add_argument(
+        "--consolidate",
+        action="store_true",
+        help="Tổng hợp các file staging parquet mới nhất vào DuckDB snapshot và cập nhật cache"
+    )
+
+    args = parser.parse_args()
+
+    if args.client:
+        fetch_single_client(args.client)
+    elif args.consolidate:
+        consolidate_staging_to_snapshot()
+    else:
+        fetch_all_clients_data()

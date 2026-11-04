@@ -74,6 +74,7 @@ st.markdown(
 )
 
 SNAPSHOT_DIR = "snapshots"
+STAGING_DIR = os.path.join(SNAPSHOT_DIR, "staging")
 LATEST_CACHE_FILE = "qc_local_cache.duckdb"
 
 HEADER_MAP = {
@@ -89,56 +90,130 @@ HEADER_MAP = {
 }
 
 
-def get_available_snapshots():
-    file_list = []
+def get_latest_staging_parquet_files():
+    """Lấy danh sách các file Parquet mới nhất của từng client từ snapshots/staging/"""
+    if not os.path.exists(STAGING_DIR):
+        return []
 
+    latest_files = []
+    # 1. Quét theo thư mục con snapshots/staging/{company}/*.parquet
+    for client_folder in os.listdir(STAGING_DIR):
+        folder_path = os.path.join(STAGING_DIR, client_folder)
+        if os.path.isdir(folder_path):
+            files = glob.glob(os.path.join(folder_path, "*.parquet"))
+            if files:
+                latest_files.append(max(files, key=os.path.getmtime))
+
+    # 2. Quét file ở thư mục gốc snapshots/staging/*.parquet (nếu có)
+    for f in glob.glob(os.path.join(STAGING_DIR, "*.parquet")):
+        latest_files.append(f)
+
+    return latest_files
+
+
+def get_available_snapshots():
+    snapshots = {}
+
+    # 1. Ưu tiên hàng đầu: Tải trực tiếp từ các file Parquet mới nhất của tất cả client
+    latest_parquet_files = get_latest_staging_parquet_files()
+    if latest_parquet_files:
+        latest_mtime = max(os.path.getmtime(fp) for fp in latest_parquet_files)
+        dt_str = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        label = f"⚡ Latest Parquet ({dt_str})"
+        snapshots[label] = "__LATEST_PARQUET__"
+
+    # 2. Thêm file cache DuckDB nếu có
     if os.path.exists(LATEST_CACHE_FILE):
         mtime = os.path.getmtime(LATEST_CACHE_FILE)
-        file_list.append((mtime, LATEST_CACHE_FILE))
-
-    if os.path.exists(SNAPSHOT_DIR):
-        files = glob.glob(os.path.join(SNAPSHOT_DIR, "qc_cache_*.duckdb"))
-        for fpath in files:
-            mtime = os.path.getmtime(fpath)
-            file_list.append((mtime, fpath))
-
-    file_list.sort(key=lambda x: x[0], reverse=True)
-
-    snapshots = {}
-    for idx, (mtime, fpath) in enumerate(file_list):
         dt_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-        icon = "⚡" if idx == 0 else "📁"
-        label = f"{icon} {dt_str}"
-
+        icon = "📁" if snapshots else "⚡"
+        label = f"{icon} DuckDB Cache ({dt_str})"
         while label in snapshots:
             label += " "
+        snapshots[label] = LATEST_CACHE_FILE
 
-        snapshots[label] = fpath
+    # 3. Thêm các snapshot DuckDB lịch sử
+    if os.path.exists(SNAPSHOT_DIR):
+        files = glob.glob(os.path.join(SNAPSHOT_DIR, "qc_cache_*.duckdb"))
+        files.sort(key=os.path.getmtime, reverse=True)
+        for fpath in files:
+            mtime = os.path.getmtime(fpath)
+            dt_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            label = f"📁 {dt_str}"
+            while label in snapshots:
+                label += " "
+            snapshots[label] = fpath
 
     return snapshots
 
 
 @st.cache_data(ttl=5)
-def load_data_from_snapshot(file_path):
-    if not os.path.exists(file_path):
+def load_data_from_snapshot(target):
+    if not target:
         return pd.DataFrame(), None, 0
 
-    mtime = os.path.getmtime(file_path)
-    snapshot_time = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    # Trường hợp 1: Tải trực tiếp từ các file Parquet mới nhất của tất cả client
+    if target == "__LATEST_PARQUET__":
+        parquet_files = get_latest_staging_parquet_files()
+        if not parquet_files:
+            return pd.DataFrame(), None, 0
 
-    con = duckdb.connect(file_path, read_only=True)
-    df = con.execute("SELECT * FROM qc_accuracy_daily").df()
-    con.close()
+        latest_mtime = max(os.path.getmtime(fp) for fp in parquet_files)
+        snapshot_time = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        file_size_mb = sum(os.path.getsize(fp) for fp in parquet_files) / (1024 * 1024)
+
+        formatted_paths = [fp.replace("\\", "/") for fp in parquet_files]
+        file_list_sql = ", ".join(f"'{p}'" for p in formatted_paths)
+
+        con = duckdb.connect()  # In-memory DuckDB connection, không xung đột file lock!
+        df = con.execute(f"""
+            SELECT 
+                company_name, 
+                company_seller_used_id, 
+                day, 
+                source, 
+                metric_name, 
+                collected_val, 
+                raw_val, 
+                accuracy_pct, 
+                qc_status, 
+                seller_name
+            FROM read_parquet([{file_list_sql}])
+        """).df()
+        con.close()
+
+    # Trường hợp 2: Tải từ 1 file Parquet đơn lẻ
+    elif str(target).endswith(".parquet"):
+        if not os.path.exists(target):
+            return pd.DataFrame(), None, 0
+        mtime = os.path.getmtime(target)
+        snapshot_time = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+        file_size_mb = os.path.getsize(target) / (1024 * 1024)
+        formatted_path = target.replace("\\", "/")
+        con = duckdb.connect()
+        df = con.execute(f"SELECT * FROM read_parquet('{formatted_path}')").df()
+        con.close()
+
+    # Trường hợp 3: Tải từ file snapshot DuckDB
+    else:
+        if not os.path.exists(target):
+            return pd.DataFrame(), None, 0
+        mtime = os.path.getmtime(target)
+        snapshot_time = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+        file_size_mb = os.path.getsize(target) / (1024 * 1024)
+        con = duckdb.connect(target, read_only=True)
+        df = con.execute("SELECT * FROM qc_accuracy_daily").df()
+        con.close()
 
     if not df.empty and "company_seller_used_id" in df.columns:
         df = df[
             df["company_seller_used_id"].notna()
             & (df["company_seller_used_id"].astype(str).str.strip() != "")
-            ].copy()
+        ].copy()
 
     if "seller_name" not in df.columns:
         df["seller_name"] = ""
+    df["seller_name"] = df["seller_name"].fillna("")
 
     return df, snapshot_time, file_size_mb
 
@@ -341,7 +416,11 @@ with snapshot_container.expander("📷 Audit Sync Snapshot", expanded=False):
             except Exception as e:
                 st.error(f"❌ Execution Error: {e}")
 
-    st.caption(f"📦 File: `{os.path.basename(selected_snapshot_path)}` ({file_size_mb:.2f} MB)")
+    if selected_snapshot_path == "__LATEST_PARQUET__":
+        latest_count = len(get_latest_staging_parquet_files())
+        st.caption(f"⚡ Source: **Latest Parquet Staging** ({latest_count} clients, {file_size_mb:.2f} MB)")
+    else:
+        st.caption(f"📦 File: `{os.path.basename(selected_snapshot_path)}` ({file_size_mb:.2f} MB)")
 
 with filter_container:
     st.header("🔍 Data Filters")

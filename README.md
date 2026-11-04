@@ -215,6 +215,27 @@ python fetch_data.py
 5. Overwrites `qc_local_cache.duckdb` for immediate dashboard display.
 6. Prunes old snapshots based on retention policies.
 
+#### Modular Staging & History Preservation (Per-Client)
+Fetch metrics for an isolated client and save a new timestamped Parquet file without overwriting older history (`snapshots/staging/<company>/<company>_<timestamp>.parquet`):
+```bash
+python fetch_data.py --client <company_name>
+```
+
+#### Consolidate Staging into DuckDB
+Aggregate all available staging Parquet files into a new timestamped DuckDB snapshot and update `qc_local_cache.duckdb`:
+```bash
+python fetch_data.py --consolidate
+```
+
+#### Automated 15-Minute Pipeline via Apache Airflow 3.3 (Docker Compose)
+Launch the containerized Airflow 3.3 stack:
+```bash
+docker compose up -d
+```
+- Airflow Web UI: `http://localhost:8080` (Username: `admin`, Password: `admin`)
+- DAG: `dag_qc_data_fetch` runs every 15 minutes (`*/15 * * * *`). It extracts each client concurrently into staging Parquet files, then consolidates them into DuckDB.
+
+
 ### 2. Launching the Streamlit Dashboard
 Start the web interface:
 ```bash
