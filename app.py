@@ -1,4 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
+import json
+import requests
 import glob
 import io
 import os
@@ -91,12 +93,12 @@ HEADER_MAP = {
 
 
 def get_latest_staging_parquet_files():
-    """Lấy danh sách các file Parquet mới nhất của từng client từ snapshots/staging/"""
+    """Retrieve the latest Parquet file for each client from snapshots/staging/"""
     if not os.path.exists(STAGING_DIR):
         return []
 
     latest_files = []
-    # 1. Quét theo thư mục con snapshots/staging/{company}/*.parquet
+    # 1. Scan client subfolders snapshots/staging/{company}/*.parquet
     for client_folder in os.listdir(STAGING_DIR):
         folder_path = os.path.join(STAGING_DIR, client_folder)
         if os.path.isdir(folder_path):
@@ -104,7 +106,7 @@ def get_latest_staging_parquet_files():
             if files:
                 latest_files.append(max(files, key=os.path.getmtime))
 
-    # 2. Quét file ở thư mục gốc snapshots/staging/*.parquet (nếu có)
+    # 2. Fallback scan for files in root snapshots/staging/*.parquet (if any)
     for f in glob.glob(os.path.join(STAGING_DIR, "*.parquet")):
         latest_files.append(f)
 
@@ -114,7 +116,7 @@ def get_latest_staging_parquet_files():
 def get_available_snapshots():
     snapshots = {}
 
-    # 1. Ưu tiên hàng đầu: Tải trực tiếp từ các file Parquet mới nhất của tất cả client
+    # 1. Top priority: Load directly from latest Parquet files across all clients
     latest_parquet_files = get_latest_staging_parquet_files()
     if latest_parquet_files:
         latest_mtime = max(os.path.getmtime(fp) for fp in latest_parquet_files)
@@ -122,7 +124,7 @@ def get_available_snapshots():
         label = f"⚡ Latest Parquet ({dt_str})"
         snapshots[label] = "__LATEST_PARQUET__"
 
-    # 2. Thêm file cache DuckDB nếu có
+    # 2. Add DuckDB cache file if available
     if os.path.exists(LATEST_CACHE_FILE):
         mtime = os.path.getmtime(LATEST_CACHE_FILE)
         dt_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
@@ -132,7 +134,7 @@ def get_available_snapshots():
             label += " "
         snapshots[label] = LATEST_CACHE_FILE
 
-    # 3. Thêm các snapshot DuckDB lịch sử
+    # 3. Add historical DuckDB snapshots
     if os.path.exists(SNAPSHOT_DIR):
         files = glob.glob(os.path.join(SNAPSHOT_DIR, "qc_cache_*.duckdb"))
         files.sort(key=os.path.getmtime, reverse=True)
@@ -152,7 +154,7 @@ def load_data_from_snapshot(target):
     if not target:
         return pd.DataFrame(), None, 0
 
-    # Trường hợp 1: Tải trực tiếp từ các file Parquet mới nhất của tất cả client
+    # Case 1: Load directly from latest Parquet files of all clients
     if target == "__LATEST_PARQUET__":
         parquet_files = get_latest_staging_parquet_files()
         if not parquet_files:
@@ -165,7 +167,7 @@ def load_data_from_snapshot(target):
         formatted_paths = [fp.replace("\\", "/") for fp in parquet_files]
         file_list_sql = ", ".join(f"'{p}'" for p in formatted_paths)
 
-        con = duckdb.connect()  # In-memory DuckDB connection, không xung đột file lock!
+        con = duckdb.connect()  # In-memory DuckDB connection, no file lock conflicts!
         df = con.execute(f"""
             SELECT 
                 company_name, 
@@ -182,7 +184,7 @@ def load_data_from_snapshot(target):
         """).df()
         con.close()
 
-    # Trường hợp 2: Tải từ 1 file Parquet đơn lẻ
+    # Case 2: Load from a single Parquet file
     elif str(target).endswith(".parquet"):
         if not os.path.exists(target):
             return pd.DataFrame(), None, 0
@@ -194,7 +196,7 @@ def load_data_from_snapshot(target):
         df = con.execute(f"SELECT * FROM read_parquet('{formatted_path}')").df()
         con.close()
 
-    # Trường hợp 3: Tải từ file snapshot DuckDB
+    # Case 3: Load from DuckDB snapshot file
     else:
         if not os.path.exists(target):
             return pd.DataFrame(), None, 0
@@ -422,6 +424,121 @@ with snapshot_container.expander("📷 Audit Sync Snapshot", expanded=False):
     else:
         st.caption(f"📦 File: `{os.path.basename(selected_snapshot_path)}` ({file_size_mb:.2f} MB)")
 
+def get_all_client_names():
+    if os.path.exists("clients.json"):
+        try:
+            with open("clients.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return [c["company_name"] for c in data if "company_name" in c]
+        except Exception:
+            return []
+    return []
+
+
+def trigger_airflow_custom_dag(selected_clients):
+    """
+    Trigger dag_qc_data_fetch_custom on Airflow 3 via REST API (JWT Auth + /api/v2).
+    If Airflow is offline, fallback to running fetch_data.py locally.
+    """
+    api_url = os.getenv("AIRFLOW_API_URL", "http://localhost:8080")
+    user = os.getenv("AIRFLOW_USER", "admin")
+    password = os.getenv("AIRFLOW_PASS", "admin")
+
+    try:
+        # Step 1: Obtain JWT access_token from Airflow 3
+        token_resp = requests.post(
+            f"{api_url}/auth/token",
+            data={"username": user, "password": password},
+            timeout=5,
+        )
+        if token_resp.status_code not in (200, 201):
+            return False, f"Airflow authentication failed ({token_resp.status_code}): {token_resp.text}"
+
+        token_data = token_resp.json()
+        access_token = token_data.get("access_token")
+        if not access_token:
+            return False, "Failed to retrieve access_token from Airflow API."
+
+        # Step 2: Call POST /api/v2/dags/{dag_id}/dagRuns
+        endpoint = f"{api_url}/api/v2/dags/dag_qc_data_fetch_custom/dagRuns"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        }
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "logical_date": now_iso,
+            "conf": {
+                "selected_clients": selected_clients
+            }
+        }
+
+        resp = requests.post(
+            endpoint,
+            json=payload,
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code in (200, 201):
+            run_data = resp.json()
+            dag_run_id = run_data.get("dag_run_id", "N/A")
+            return True, f"Triggered Airflow DAG successfully! (Run ID: `{dag_run_id}`)"
+        else:
+            return False, f"Airflow API Error ({resp.status_code}): {resp.text}"
+    except requests.exceptions.RequestException as e:
+        return None, str(e)
+
+
+with snapshot_container.expander("🎯 Custom Client Sync (Airflow)", expanded=False):
+    st.write("Select one or more clients to trigger on-demand pipeline:")
+    all_clients = get_all_client_names()
+
+    col_btn1, col_btn2 = st.columns(2)
+    if col_btn1.button("Select All", use_container_width=True):
+        st.session_state["selected_sync_clients"] = all_clients
+    if col_btn2.button("Clear All", use_container_width=True):
+        st.session_state["selected_sync_clients"] = []
+
+    current_selection = st.session_state.get("selected_sync_clients", [])
+
+    selected_clients_to_run = st.multiselect(
+        "Clients to sync:",
+        options=all_clients,
+        default=current_selection,
+        help="Only selected clients will run; others will be skipped.",
+        key="custom_clients_multiselect",
+    )
+
+    if st.button("🚀 Trigger Sync for Selected Clients", use_container_width=True):
+        if not selected_clients_to_run:
+            st.warning("⚠️ Please select at least 1 client to proceed!")
+        else:
+            with st.spinner(f"Sending trigger request for {len(selected_clients_to_run)} client(s)..."):
+                ok, msg = trigger_airflow_custom_dag(selected_clients_to_run)
+                if ok is True:
+                    st.success(f"✅ {msg}")
+                    st.markdown("[🔗 Open Airflow Web UI to monitor progress](http://localhost:8080/dags/dag_qc_data_fetch_custom/grid)")
+                elif ok is False:
+                    st.error(f"❌ {msg}")
+                else:
+                    st.info(f"ℹ️ Airflow offline ({msg}). Automatically switching to local execution...")
+                    all_success = True
+                    for c in selected_clients_to_run:
+                        sub_res = subprocess.run(["python", "fetch_data.py", "--client", c], capture_output=True, text=True)
+                        if sub_res.returncode != 0:
+                            st.error(f"❌ Error fetching client [{c}]: {sub_res.stderr}")
+                            all_success = False
+                            break
+                    if all_success:
+                        sub_res = subprocess.run(["python", "fetch_data.py", "--consolidate"], capture_output=True, text=True)
+                        if sub_res.returncode == 0:
+                            st.success(f"✅ Successfully synced and consolidated {len(selected_clients_to_run)} client(s)!")
+                            st.cache_data.clear()
+                            st.rerun()
+                        else:
+                            st.error(f"❌ Error consolidating: {sub_res.stderr}")
+
+
 with filter_container:
     st.header("🔍 Data Filters")
 
@@ -605,7 +722,7 @@ else:
     }
 
 
-    # Hiển thị rõ ràng seller_id kèm theo tên shop bên cạnh ngăn cách bằng khoảng trắng/dấu gạch nhẹ trên trục Y
+    # Clearly display seller_id with shop name on the Y-axis
     def make_chart_y_label(row):
         sid = row["company_seller_used_id"]
         sname = row.get("seller_name", "")

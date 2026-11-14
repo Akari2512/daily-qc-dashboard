@@ -1,14 +1,16 @@
 import argparse
-from datetime import datetime
+import concurrent.futures
 import glob
 import json
 import os
+import re
 import shutil
 import sys
 import time
+from datetime import datetime
 import duckdb
-from dotenv import load_dotenv
 import pandas as pd
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
@@ -20,8 +22,75 @@ if hasattr(sys.stderr, "reconfigure"):
 
 load_dotenv()
 
-DEFAULT_DB_USER = os.getenv("DB_USER")
-DEFAULT_DB_PASS = os.getenv("DB_PASS")
+
+def load_db_credentials():
+    """
+    Scan and load database credentials from environment variables (.env).
+    Supports:
+      - Multi-account: DB_USER_1, DB_PASS_1, DB_USER_2, DB_PASS_2, ...
+      - Single-account: DB_USER, DB_PASS
+    Returns: List[dict] with format [{'user': ..., 'pass': ..., 'tag': ...}, ...]
+    """
+    credentials = []
+
+    # 1. Scan numbered pairs: DB_USER_1, DB_PASS_1, DB_USER_2, ...
+    user_pattern = re.compile(r"^DB_USER_(\d+)$", re.IGNORECASE)
+    indexed_keys = []
+    for key in os.environ:
+        match = user_pattern.match(key.strip())
+        if match:
+            idx = int(match.group(1))
+            indexed_keys.append((idx, key.strip()))
+
+    indexed_keys.sort(key=lambda x: x[0])
+    for idx, user_key in indexed_keys:
+        user_val = os.getenv(user_key, "").strip()
+        pass_key = f"DB_PASS_{idx}"
+        pass_val = None
+        for k, v in os.environ.items():
+            if k.strip().lower() == pass_key.lower():
+                pass_val = v.strip()
+                break
+        if pass_val is None:
+            pass_val = os.getenv(pass_key, "").strip()
+
+        if user_val and pass_val:
+            # Skip default placeholder values
+            if user_val.lower() not in ["yourusername", ""] and pass_val.lower() not in ["yourpassword", ""]:
+                credentials.append({
+                    "user": user_val,
+                    "pass": pass_val,
+                    "tag": f"DB_USER_{idx}"
+                })
+
+    # 2. Scan legacy single DB_USER / DB_PASS if present and not already added
+    single_user = os.getenv("DB_USER", "").strip()
+    single_pass = os.getenv("DB_PASS", "").strip()
+    if single_user and single_pass:
+        if single_user.lower() not in ["yourusername", ""] and single_pass.lower() not in ["yourpassword", ""]:
+            if not any(c["user"] == single_user for c in credentials):
+                credentials.append({
+                    "user": single_user,
+                    "pass": single_pass,
+                    "tag": "DB_USER"
+                })
+
+    return credentials
+
+
+def mask_username(username: str) -> str:
+    """Shorten or mask username for clean and safe logging."""
+    if not username:
+        return ""
+    if "@" in username:
+        parts = username.split("@")
+        return parts[0]
+    return username[:6] + "..." if len(username) > 8 else username
+
+
+DB_CREDENTIALS = load_db_credentials()
+DEFAULT_DB_USER = DB_CREDENTIALS[0]["user"] if DB_CREDENTIALS else os.getenv("DB_USER")
+DEFAULT_DB_PASS = DB_CREDENTIALS[0]["pass"] if DB_CREDENTIALS else os.getenv("DB_PASS")
 CLIENTS_FILE = "clients.json"
 SNAPSHOT_DIR = "snapshots"
 STAGING_DIR = os.path.join(SNAPSHOT_DIR, "staging")
@@ -49,15 +118,15 @@ SQL_FILES = {
 
 
 def load_clients():
-    """Tải danh sách cấu hình clients từ clients.json"""
+    """Load client configuration list from clients.json"""
     if not os.path.exists(CLIENTS_FILE):
-        raise FileNotFoundError(f"❌ Không tìm thấy file {CLIENTS_FILE}.")
+        raise FileNotFoundError(f"❌ File not found: {CLIENTS_FILE}.")
     with open(CLIENTS_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
 def get_seller_mapping_for_client(company_name):
-    """Đọc file mapping active seller từ thư mục clients/"""
+    """Read active seller mapping file from clients/ directory"""
     if not os.path.exists(CLIENTS_SELLER_DIR):
         return {}
 
@@ -103,12 +172,12 @@ def get_seller_mapping_for_client(company_name):
 
         return mapping
     except Exception as e:
-        print(f"⚠️ Lỗi khi đọc file CSV active sellers cho {company_name}: {e}", flush=True)
+        print(f"⚠️ Error reading active sellers CSV file for {company_name}: {e}", flush=True)
         return {}
 
 
 def apply_retention_policy():
-    """Áp dụng chính sách lưu trữ snapshots DuckDB (giữ tối đa 7 ngày và 10 file)"""
+    """Apply DuckDB snapshot retention policy (keep maximum 7 days and 10 files)"""
     if not os.path.exists(SNAPSHOT_DIR):
         return
     now_ts = time.time()
@@ -123,7 +192,7 @@ def apply_retention_policy():
             try:
                 os.remove(fpath)
             except Exception as e:
-                print(f"⚠️ Lỗi xóa file {fpath}: {e}", flush=True)
+                print(f"⚠️ Error deleting file {fpath}: {e}", flush=True)
         else:
             remaining_files.append(fpath)
 
@@ -132,13 +201,13 @@ def apply_retention_policy():
         try:
             os.remove(oldest_fpath)
         except Exception as e:
-            print(f"⚠️ Lỗi xóa file {oldest_fpath}: {e}", flush=True)
+            print(f"⚠️ Error deleting file {oldest_fpath}: {e}", flush=True)
 
 
 def apply_staging_parquet_retention():
     """
-    Dọn dẹp các file staging parquet cũ hơn MAX_RETENTION_DAYS (7 ngày)
-    để lưu trữ lịch sử an toàn mà không làm đầy bộ nhớ ổ đĩa.
+    Clean up staging parquet files older than MAX_RETENTION_DAYS (7 days)
+    to safely preserve history without exhausting disk storage.
     """
     if not os.path.exists(STAGING_DIR):
         return
@@ -152,39 +221,114 @@ def apply_staging_parquet_retention():
                     try:
                         os.remove(fpath)
                     except Exception as e:
-                        print(f"⚠️ Lỗi xóa file staging cũ {fpath}: {e}", flush=True)
+                        print(f"⚠️ Error deleting old staging file {fpath}: {e}", flush=True)
 
 
-def execute_query_with_retry(engine, sql_text, company_name, query_key):
-    """Thực thi query với cơ chế retry khi chạm trần session credential."""
+def create_client_engines(client_info, credentials):
+    """
+    Create a list of SQLAlchemy Engines from credential pool for a client.
+    If client has custom db_user / db_pass, only use that custom configuration.
+    Otherwise, create engine pool corresponding to credentials loaded from .env.
+    """
+    host = client_info["db_host"]
+    port = client_info.get("db_port", 5432)
+    dbname = client_info["db_name"]
+
+    custom_user = client_info.get("db_user")
+    custom_pass = client_info.get("db_pass")
+    if custom_user and custom_pass:
+        creds_to_use = [{"user": custom_user, "pass": custom_pass, "tag": "CLIENT_CONFIG"}]
+    else:
+        creds_to_use = credentials
+
+    engines_info = []
+    for cred in creds_to_use:
+        connection_url = URL.create(
+            drivername="postgresql+psycopg2",
+            username=cred["user"],
+            password=cred["pass"],
+            host=host,
+            port=int(port),
+            database=dbname,
+        )
+        engine = create_engine(
+            connection_url,
+            connect_args={"connect_timeout": 15},
+            pool_size=3,
+            max_overflow=2,
+            pool_pre_ping=True
+        )
+        engines_info.append({
+            "engine": engine,
+            "user": cred["user"],
+            "user_masked": mask_username(cred["user"]),
+            "tag": cred.get("tag", "DB_USER")
+        })
+    return engines_info
+
+
+def execute_query_with_retry(engine_or_engines, sql_text, company_name, query_key):
+    """
+    Execute query with retry mechanism and automatic failover across session credentials.
+    Supports:
+      - 1 single SQLAlchemy Engine (backward compatible)
+      - Or a list of dict engine info [{'engine': eng, 'user_masked': ..., 'tag': ...}]
+    When encountering session limits / connection errors (OperationalError):
+      1. Automatically switch immediately to next session credential in pool (instant failover).
+      2. If all credentials in pool are busy, wait RETRY_DELAY seconds before retrying entire pool.
+    """
+    if isinstance(engine_or_engines, list):
+        engines_pool = engine_or_engines
+    elif hasattr(engine_or_engines, "connect"):
+        engines_pool = [{"engine": engine_or_engines, "user_masked": "default", "tag": "SESSION"}]
+    elif isinstance(engine_or_engines, dict) and "engine" in engine_or_engines:
+        engines_pool = [engine_or_engines]
+    else:
+        raise ValueError("❌ Invalid engine_or_engines argument.")
+
     for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            chunks = []
-            with engine.connect() as conn:
-                for chunk in pd.read_sql_query(
-                        text(sql_text),
-                        conn,
-                        chunksize=CHUNK_SIZE
-                ):
-                    chunks.append(chunk)
-            if chunks:
-                return pd.concat(chunks, ignore_index=True)
-            return pd.DataFrame()
-        except OperationalError as db_err:
-            print(
-                f"\n⚠️ [CẢNH BÁO] [{company_name}] ({query_key}) Gặp lỗi kết nối / Chạm trần session credential (Lần {attempt}/{MAX_RETRIES}):",
-                flush=True)
-            print(f"   Chi tiết: {db_err}", flush=True)
-            print(f"   👉 Hãy ngắt bớt các kết nối thủ công (DBeaver, query cũ) để tiếp tục!", flush=True)
-            if attempt == MAX_RETRIES:
-                raise db_err
-            print(f"   ⏳ Đang chờ {RETRY_DELAY} giây trước khi tự động thử lại...", flush=True)
-            time.sleep(RETRY_DELAY)
+        for eng_idx, eng_info in enumerate(engines_pool):
+            current_engine = eng_info["engine"]
+            tag = eng_info.get("tag", "SESSION")
+            user_masked = eng_info.get("user_masked", "")
+            try:
+                chunks = []
+                with current_engine.connect() as conn:
+                    for chunk in pd.read_sql_query(
+                            text(sql_text),
+                            conn,
+                            chunksize=CHUNK_SIZE
+                    ):
+                        chunks.append(chunk)
+                if chunks:
+                    return pd.concat(chunks, ignore_index=True)
+                return pd.DataFrame()
+            except OperationalError as db_err:
+                has_next = (eng_idx < len(engines_pool) - 1)
+                if has_next:
+                    next_eng = engines_pool[eng_idx + 1]
+                    print(
+                        f"\n⚠️ [{company_name}] ({query_key}) Session {tag} ({user_masked}) busy/connection limit reached. "
+                        f"Auto-switching session to {next_eng['tag']} ({next_eng.get('user_masked', '')})...",
+                        flush=True
+                    )
+                    continue
+                else:
+                    print(
+                        f"\n⚠️ [WARNING] [{company_name}] ({query_key}) All database sessions busy/reached connection quota (Attempt {attempt}/{MAX_RETRIES}):",
+                        flush=True
+                    )
+                    print(f"   Details: {db_err}", flush=True)
+                    print(f"   👉 Please disconnect manual connections (DBeaver, idle queries) if necessary!", flush=True)
+                    if attempt == MAX_RETRIES:
+                        raise db_err
+                    print(f"   ⏳ Waiting {RETRY_DELAY} seconds before retrying entire session pool...", flush=True)
+                    time.sleep(RETRY_DELAY)
     return pd.DataFrame()
 
 
 def calculate_qc_status(row):
-    """Đánh giá trạng thái QC dựa trên giá trị thu thập và benchmark"""
+    """Evaluate QC status based on collected and benchmark raw values"""
     rv = row['raw_val']
     cv = row['collected_val']
     r_zero = pd.isna(rv) or rv <= 0
@@ -205,72 +349,105 @@ def calculate_qc_status(row):
     return 'CRITICAL'
 
 
-def fetch_single_client(company_name, client_info=None):
+def fetch_single_client(company_name, client_info=None, credentials=None, client_idx=0, max_query_workers=None):
     """
-    Trích xuất dữ liệu QC cho 1 client duy nhất và lưu vào file staging Parquet.
-    KHÔNG ghi đè file cũ: Mỗi lần chạy tạo 1 file Parquet mới có timestamp trong thư mục
-    snapshots/staging/{company_name}/ để bảo toàn lịch sử trích xuất.
+    Extract QC data for a single client and save to staging Parquet file.
+    Supports round-robin database credential sessions and parallel queries for optimal speed.
+    DOES NOT overwrite old files: Each execution creates a new timestamped Parquet file in
+    snapshots/staging/{company_name}/ to preserve historical snapshots.
     """
-    if not DEFAULT_DB_USER or not DEFAULT_DB_PASS:
-        raise ValueError("❌ Thiếu DB_USER hoặc DB_PASS trong file .env!")
+    if credentials is None:
+        credentials = DB_CREDENTIALS
+    if not credentials and (not DEFAULT_DB_USER or not DEFAULT_DB_PASS):
+        raise ValueError(
+            "❌ No valid database credentials found in .env file!\n"
+            "   Please check .env for variables: DB_USER_1/DB_PASS_1, DB_USER_2/DB_PASS_2... or DB_USER/DB_PASS."
+        )
 
     if not client_info:
         clients = load_clients()
-        matched = [c for c in clients if c["company_name"].strip().lower() == company_name.strip().lower()]
-        if not matched:
-            raise ValueError(f"❌ Không tìm thấy cấu hình cho client '{company_name}' trong {CLIENTS_FILE}")
-        client_info = matched[0]
+        matched_idx = next(
+            (i for i, c in enumerate(clients) if c["company_name"].strip().lower() == company_name.strip().lower()),
+            -1
+        )
+        if matched_idx == -1:
+            raise ValueError(f"❌ Client configuration not found for '{company_name}' in {CLIENTS_FILE}")
+        client_info = clients[matched_idx]
+        client_idx = matched_idx
 
     company_name = client_info["company_name"]
-    host = client_info["db_host"]
-    port = client_info.get("db_port", 5432)
-    dbname = client_info["db_name"]
-    db_user = client_info.get("db_user", DEFAULT_DB_USER)
-    db_pass = client_info.get("db_pass", DEFAULT_DB_PASS)
 
-    print(f"\n🔄 Đang kết nối Client: [{company_name}]...", flush=True)
+    print(f"\n🔄 Connecting Client: [{company_name}]...", flush=True)
 
     seller_mapping = get_seller_mapping_for_client(company_name)
     active_sellers = list(seller_mapping.keys())
 
     if active_sellers:
-        print(f"  📌 Đã áp dụng bộ lọc: {len(active_sellers)} active sellers từ CSV", flush=True)
+        print(f"  📌 Filter applied: {len(active_sellers)} active sellers from CSV", flush=True)
     else:
-        print("  ℹ️ Không tìm thấy file CSV active sellers, lấy tất cả sellers.", flush=True)
+        print("  ℹ️ Active sellers CSV not found, retrieving all sellers.", flush=True)
+
+    engines_info = create_client_engines(client_info, credentials)
+    if not engines_info:
+        raise ValueError(f"❌ Unable to initialize database engine for client [{company_name}]!")
+
+    # Configure SQL query concurrency (default: min(len(SQL_FILES), len(engines)*2), minimum 2)
+    query_concurrency = max_query_workers if max_query_workers else min(len(SQL_FILES), max(2, len(engines_info) * 2))
+    active_sessions_str = ", ".join(f"{e['tag']}({e['user_masked']})" for e in engines_info)
+    print(
+        f"  ⚡ Active session pool [{active_sessions_str}] - Running {query_concurrency} concurrent queries",
+        flush=True
+    )
 
     try:
-        connection_url = URL.create(
-            drivername="postgresql+psycopg2",
-            username=db_user,
-            password=db_pass,
-            host=host,
-            port=int(port),
-            database=dbname,
-        )
-        engine = create_engine(connection_url, connect_args={"connect_timeout": 15})
-
         dfs_dict = {}
-        for key, filename in SQL_FILES.items():
+
+        def _fetch_single_query(q_idx, key, filename):
             file_path = os.path.join(QUERY_DIR, filename)
             if not os.path.exists(file_path):
-                raise FileNotFoundError(f"❌ Không tìm thấy file query: {file_path}")
+                raise FileNotFoundError(f"❌ Query file not found: {file_path}")
 
             with open(file_path, "r", encoding="utf-8") as f:
                 sql_content = f.read()
 
             final_sql = sql_content.replace(":company_name", f"'{company_name}'")
 
-            print(f"  📥 Đang tải dữ liệu [{key}]...", flush=True)
-            dfs_dict[key] = execute_query_with_retry(engine, final_sql, company_name, key)
+            # Alternate engine by offset (client_idx + q_idx) to distribute load evenly across credentials
+            assigned_idx = (client_idx + q_idx) % len(engines_info)
+            primary_engine_info = engines_info[assigned_idx]
 
-        df_raw = dfs_dict["raw"]
-        df_api = dfs_dict["api"]
-        df_sales_sku = dfs_dict["sales_sku"]
-        df_traffic_sku = dfs_dict["traffic_sku"]
-        df_visitor_sku = dfs_dict["visitor_sku"]
-        df_sales_seller = dfs_dict["sales_seller"]
-        df_traffic_seller = dfs_dict["traffic_seller"]
-        df_visitor_seller = dfs_dict["visitor_seller"]
+            # Prioritized engine pool (primary first, then others for immediate failover if busy)
+            ordered_pool = [primary_engine_info] + [e for i, e in enumerate(engines_info) if i != assigned_idx]
+
+            print(
+                f"  📥 [{company_name}] Starting query [{key}] via session {primary_engine_info['tag']} ({primary_engine_info['user_masked']})...",
+                flush=True
+            )
+            df = execute_query_with_retry(ordered_pool, final_sql, company_name, key)
+            return key, df
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=query_concurrency) as executor:
+            future_to_key = {
+                executor.submit(_fetch_single_query, idx, key, filename): key
+                for idx, (key, filename) in enumerate(SQL_FILES.items())
+            }
+            for future in concurrent.futures.as_completed(future_to_key):
+                key = future_to_key[future]
+                try:
+                    k, df_res = future.result()
+                    dfs_dict[k] = df_res
+                except Exception as query_exc:
+                    print(f"❌ Error executing query [{key}] for Client [{company_name}]: {query_exc}", flush=True)
+                    raise query_exc
+
+        df_raw = dfs_dict.get("raw", pd.DataFrame())
+        df_api = dfs_dict.get("api", pd.DataFrame())
+        df_sales_sku = dfs_dict.get("sales_sku", pd.DataFrame())
+        df_traffic_sku = dfs_dict.get("traffic_sku", pd.DataFrame())
+        df_visitor_sku = dfs_dict.get("visitor_sku", pd.DataFrame())
+        df_sales_seller = dfs_dict.get("sales_seller", pd.DataFrame())
+        df_traffic_seller = dfs_dict.get("traffic_seller", pd.DataFrame())
+        df_visitor_seller = dfs_dict.get("visitor_seller", pd.DataFrame())
 
         key_frames = [
             df_raw[['company_seller_used_id', 'day']] if not df_raw.empty else pd.DataFrame(
@@ -298,7 +475,7 @@ def fetch_single_client(company_name, client_info=None):
             all_keys = all_keys[all_keys['company_seller_used_id'].isin(active_sellers)]
 
         if all_keys.empty:
-            print(f"  ⚠️ Không có dữ liệu cho Client [{company_name}].", flush=True)
+            print(f"  ⚠️ No data returned for Client [{company_name}].", flush=True)
             return pd.DataFrame()
 
         merged = all_keys.copy()
@@ -365,7 +542,7 @@ def fetch_single_client(company_name, client_info=None):
         final_client_df['seller_name'] = final_client_df['company_seller_used_id'].map(seller_mapping).fillna("")
         final_client_df['extracted_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Lưu vào staging Parquet theo từng client và timestamp (KHÔNG ghi đè, bảo toàn lịch sử)
+        # Save to staging Parquet by client and timestamp (DO NOT overwrite, preserve history)
         safe_company_filename = "".join(c for c in company_name if c.isalnum() or c in ("-", "_")).rstrip()
         client_dir = os.path.join(STAGING_DIR, safe_company_filename)
         os.makedirs(client_dir, exist_ok=True)
@@ -376,49 +553,56 @@ def fetch_single_client(company_name, client_info=None):
 
         final_client_df.to_parquet(temp_staging_file, index=False, engine="pyarrow")
         os.replace(temp_staging_file, staging_file)
-        print(f"  💾 Đã lưu staging parquet mới (lưu lịch sử): {staging_file} ({len(final_client_df)} dòng)", flush=True)
+        print(f"  💾 Saved new staging parquet (historical snapshot): {staging_file} ({len(final_client_df)} rows)", flush=True)
 
         return final_client_df
 
     except Exception as e:
-        print(f"❌ Lỗi khi xử lý Client [{company_name}]: {e}", flush=True)
+        print(f"❌ Error processing Client [{company_name}]: {e}", flush=True)
         raise e
+    finally:
+        # Dispose connection pools of all engines to avoid lingering sessions on RDS database
+        for eng_info in engines_info:
+            try:
+                eng_info["engine"].dispose()
+            except Exception:
+                pass
 
 
 def consolidate_staging_to_snapshot():
     """
-    Tổng hợp file staging Parquet mới nhất của từng client trong snapshots/staging/ thành snapshot DuckDB
-    và cập nhật file qc_local_cache.duckdb chính một cách an toàn.
-    Không ghi đè các file parquet cũ, giữ lại toàn bộ lịch sử.
+    Consolidate the latest staging Parquet file for each client in snapshots/staging/ into a DuckDB snapshot
+    and safely update the primary qc_local_cache.duckdb file.
+    Does not overwrite older parquet files, preserving complete history.
     """
     start_time = time.time()
     if not os.path.exists(STAGING_DIR):
-        print(f"⚠️ Thư mục staging không tồn tại: {STAGING_DIR}", flush=True)
+        print(f"⚠️ Staging directory does not exist: {STAGING_DIR}", flush=True)
         return False
 
     latest_files = []
 
-    # 1. Quét theo thư mục con riêng biệt của từng client: snapshots/staging/{company}/*.parquet
+    # 1. Scan individual client subfolders: snapshots/staging/{company}/*.parquet
     for client_folder in os.listdir(STAGING_DIR):
         folder_path = os.path.join(STAGING_DIR, client_folder)
         if os.path.isdir(folder_path):
             files = glob.glob(os.path.join(folder_path, "*.parquet"))
             if files:
-                # Chọn file parquet có thời gian chỉnh sửa mới nhất
+                # Select the parquet file with the latest modification time
                 latest_f = max(files, key=os.path.getmtime)
                 latest_files.append(latest_f)
 
-    # 2. Hỗ trợ dự phòng quét file ở thư mục gốc snapshots/staging/*.parquet (nếu có)
+    # 2. Fallback scan for files in root snapshots/staging/*.parquet (if any)
     root_files = glob.glob(os.path.join(STAGING_DIR, "*.parquet"))
     for rf in root_files:
         latest_files.append(rf)
 
     if not latest_files:
-        print(f"⚠️ Không tìm thấy file staging parquet nào trong {STAGING_DIR}!", flush=True)
+        print(f"⚠️ No staging parquet files found in {STAGING_DIR}!", flush=True)
         return False
 
     print(
-        f"\n📦 Đang tổng hợp (consolidate) {len(latest_files)} file staging mới nhất từ các client vào DuckDB...",
+        f"\n📦 Consolidating {len(latest_files)} latest client staging files into DuckDB...",
         flush=True
     )
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
@@ -447,43 +631,79 @@ def consolidate_staging_to_snapshot():
     row_count = con.execute("SELECT count(*) FROM qc_accuracy_daily").fetchone()[0]
     con.close()
 
-    # Copy sang cache chính LATEST_CACHE_FILE
-    # Lưu ý: Trong Docker bind mount, nếu mount trực tiếp 1 file đơn lẻ thì os.replace() sẽ bị lỗi Errno 16 (Device or resource busy).
-    # shutil.copyfile() mở file và ghi trực tiếp vào inode mount point an toàn tuyệt đối.
+    # Safely copy to primary cache LATEST_CACHE_FILE
+    # Note: In Docker bind mounts, mounting a single file directly causes os.replace() to fail with Errno 16 (Device or resource busy).
+    # shutil.copyfile() opens and writes directly to the mounted file descriptor safely.
     try:
         shutil.copyfile(snapshot_path, LATEST_CACHE_FILE)
     except Exception as e:
-        print(f"⚠️ Không thể cập nhật {LATEST_CACHE_FILE}: {e}", flush=True)
+        print(f"⚠️ Unable to update {LATEST_CACHE_FILE}: {e}", flush=True)
 
     apply_retention_policy()
     apply_staging_parquet_retention()
 
     print(
-        f"🎉 Hoàn tất consolidate {row_count} dòng dữ liệu vào {snapshot_path} và {LATEST_CACHE_FILE} trong {time.time() - start_time:.2f}s!",
+        f"🎉 Successfully consolidated {row_count} rows into {snapshot_path} and {LATEST_CACHE_FILE} in {time.time() - start_time:.2f}s!",
         flush=True
     )
     return True
 
 
-def fetch_all_clients_data():
+def fetch_all_clients_data(max_client_workers=None, max_query_workers=None):
     """
-    Luồng tuần tự mặc định: fetch tất cả client và consolidate (tương thích 100% với Streamlit).
+    Fetch all clients and consolidate (100% compatible with Streamlit and Airflow).
+    Supports round-robin database credential sessions and parallel execution.
     """
-    if not DEFAULT_DB_USER or not DEFAULT_DB_PASS:
-        raise ValueError("❌ Thiếu DB_USER hoặc DB_PASS trong file .env!")
+    credentials = DB_CREDENTIALS
+    if not credentials and (not DEFAULT_DB_USER or not DEFAULT_DB_PASS):
+        raise ValueError(
+            "❌ No database credentials found in .env file!\n"
+            "   Please check .env for variables: DB_USER_1/DB_PASS_1, DB_USER_2/DB_PASS_2... or DB_USER/DB_PASS."
+        )
 
     start_all = time.time()
     clients = load_clients()
 
-    for client in clients:
-        company_name = client["company_name"]
-        try:
-            fetch_single_client(company_name, client)
-        except Exception as e:
-            print(f"⚠️ Bỏ qua client [{company_name}] do lỗi: {e}", flush=True)
+    if max_client_workers is None:
+        # If 2 or more credentials, allow concurrent clients matching credential count
+        # If 1 credential, run 1 client at a time to prevent exceeding connection quotas
+        max_client_workers = min(len(clients), len(credentials)) if len(credentials) > 1 else 1
+
+    print(
+        f"\n🚀 Starting fetch cycle for {len(clients)} clients with {len(credentials)} database credentials "
+        f"(Client Concurrency: {max_client_workers})...",
+        flush=True
+    )
+
+    if max_client_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_client_workers) as executor:
+            future_to_client = {
+                executor.submit(
+                    fetch_single_client,
+                    c["company_name"],
+                    c,
+                    credentials,
+                    idx,
+                    max_query_workers
+                ): c["company_name"]
+                for idx, c in enumerate(clients)
+            }
+            for future in concurrent.futures.as_completed(future_to_client):
+                c_name = future_to_client[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"⚠️ Skipping client [{c_name}] due to error: {e}", flush=True)
+    else:
+        for idx, client in enumerate(clients):
+            company_name = client["company_name"]
+            try:
+                fetch_single_client(company_name, client, credentials, idx, max_query_workers)
+            except Exception as e:
+                print(f"⚠️ Skipping client [{company_name}] due to error: {e}", flush=True)
 
     consolidate_staging_to_snapshot()
-    print(f"\n🎉 Hoàn tất toàn bộ chu trình sync trong {time.time() - start_all:.2f}s!", flush=True)
+    print(f"\n🎉 Completed full sync cycle in {time.time() - start_all:.2f}s!", flush=True)
 
 
 if __name__ == "__main__":
@@ -491,19 +711,31 @@ if __name__ == "__main__":
     parser.add_argument(
         "--client",
         type=str,
-        help="Chỉ định tên company_name để fetch và lưu file staging parquet mới (không ghi đè file cũ)"
+        help="Specify company_name to fetch and save to new staging parquet file (preserves history)"
     )
     parser.add_argument(
         "--consolidate",
         action="store_true",
-        help="Tổng hợp các file staging parquet mới nhất vào DuckDB snapshot và cập nhật cache"
+        help="Consolidate the latest staging parquet files into DuckDB snapshot and update cache"
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of client worker threads for full sync (default: auto-calculated from credential count)"
+    )
+    parser.add_argument(
+        "--query-workers",
+        type=int,
+        default=None,
+        help="Number of concurrent SQL query threads per client (default: auto-calculated from credential count)"
     )
 
     args = parser.parse_args()
 
     if args.client:
-        fetch_single_client(args.client)
+        fetch_single_client(args.client, max_query_workers=args.query_workers)
     elif args.consolidate:
         consolidate_staging_to_snapshot()
     else:
-        fetch_all_clients_data()
+        fetch_all_clients_data(max_client_workers=args.workers, max_query_workers=args.query_workers)

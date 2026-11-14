@@ -29,7 +29,7 @@ The system connects to multiple PostgreSQL client databases, extracts daily perf
     - [3. Running CSV \& DuckDB Reconciliation](#3-running-csv--duckdb-reconciliation)
   - [Snapshot Retention \& Maintenance](#snapshot-retention--maintenance)
   - [Troubleshooting \& FAQs](#troubleshooting--faqs)
-    - [1. `ValueError: ❌ Thiếu DB_USER hoặc DB_PASS trong file .env!`](#1-valueerror--thiếu-db_user-hoặc-db_pass-trong-file-env)
+    - [1. `ValueError: ❌ Missing DB_USER or DB_PASS in .env file!`](#1-valueerror--missing-db_user-or-db_pass-in-env-file)
     - [2. `⚠️ No snapshot files found! Please run the ETL pipeline first.`](#2-️-no-snapshot-files-found-please-run-the-etl-pipeline-first)
     - [3. PostgreSQL Connection Timeouts](#3-postgresql-connection-timeouts)
     - [4. DuckDB File Lock (`duckdb.IOException: Could not set lock on file`)](#4-duckdb-file-lock-duckdbioexception-could-not-set-lock-on-file)
@@ -167,16 +167,24 @@ pip install -r requirements.txt
 
 ## Configuration
 
-### 1. Environment Variables (`.env`)
-Create a `.env` file from the example template:
-```bash
+### 1. Environment Variables (.env)
+Create a .env file from the example template:
+`ash
 cp .env.example .env
-```
-Populate the database credentials used for connecting to client PostgreSQL instances:
-```env
-DB_USER=   #Credentials's Username database
-DB_PASS=   #Credentials's Password database
-```
+`
+Populate the database credentials used for connecting to client PostgreSQL instances (Supports configuring multiple database credentials to distribute sessions and accelerate concurrent queries):
+`env
+# Multi-database credentials (Session Splitting & Concurrency Boost)
+DB_USER_1=yourusername1@adaglobal.com
+DB_PASS_1=yourpassword1
+
+DB_USER_2=yourusername2@adaglobal.com
+DB_PASS_2=yourpassword2
+
+# Legacy single credential fallback:
+# DB_USER=yourusername@adaglobal.com
+# DB_PASS=yourpassword
+`
 
 ### 2. Client Database Registry (`clients.json`)
 Create `clients.json` in the root directory defining the target databases:
@@ -279,7 +287,7 @@ Snapshots are stored in `snapshots/` using the naming pattern `qc_cache_%Y%m%d_%
 
 ## Troubleshooting & FAQs
 
-### 1. `ValueError: ❌ Thiếu DB_USER hoặc DB_PASS trong file .env!`
+### 1. `ValueError: ❌ Missing DB_USER or DB_PASS in .env file!`
 - **Solution**: Ensure `.env` exists in the project root and defines `DB_USER` and `DB_PASS`.
 
 ### 2. `⚠️ No snapshot files found! Please run the ETL pipeline first.`
