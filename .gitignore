@@ -4,6 +4,7 @@ __pycache__/
 
 # IDE Settings
 .idea/
+.pytest_cache/
 
 # Environment variables & Secrets
 .env
@@ -19,6 +20,10 @@ clients/*
 clients.json
 
 reconcile_csv.py
+
+# Airflow
+airflow/logs/
+**/__pycache__/
 
 # OS specific files
 .DS_Store

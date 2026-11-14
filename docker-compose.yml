@@ -6,6 +6,8 @@ x-airflow-common: &airflow-common
   environment:
     &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "32"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "16"
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
     AIRFLOW__CORE__FERNET_KEY: "fb1e523f044bb77da96dfa4b13a77d34"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
@@ -53,7 +55,7 @@ services:
   airflow-init:
     <<: *airflow-common
     container_name: airflow-init
-    command: version
+    command: bash -c "airflow db migrate && (airflow pools set duckdb_consolidate_pool 1 'Serialize DuckDB snapshot consolidation' || true)"
     environment:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: "true"
