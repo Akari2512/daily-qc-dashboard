@@ -1,8 +1,8 @@
+import argparse
 from datetime import datetime
 import glob
 import json
 import os
-import shutil
 import sys
 import time
 import duckdb
@@ -13,7 +13,9 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
 load_dotenv()
 
@@ -54,6 +56,7 @@ SQL_FILES = {
 
 
 def get_seller_mapping_for_client(company_name):
+    """Đọc file CSV client và tạo mapping ID chuẩn khớp với định dạng SQL: company || ' - ' || seller_used_id"""
     if not os.path.exists(CLIENTS_SELLER_DIR):
         return {}
 
@@ -88,12 +91,14 @@ def get_seller_mapping_for_client(company_name):
                 break
 
         mapping = {}
-        prefix = f"{company_name} - "
+        prefix_pattern = f"{company_name} - "
+
         for _, row in df_sellers.iterrows():
             raw_id = str(row[id_col]).strip() if pd.notna(row[id_col]) else ""
             if not raw_id:
                 continue
-            full_id = raw_id if raw_id.startswith(prefix) else f"{prefix}{raw_id}"
+            # ✅ Đảm bảo định dạng chuẩn: company - seller_used_id
+            full_id = raw_id if raw_id.startswith(prefix_pattern) else f"{company_name} - {raw_id}"
             name = str(row[name_col]).strip() if name_col and pd.notna(row[name_col]) else ""
             mapping[full_id] = name
 
@@ -103,11 +108,12 @@ def get_seller_mapping_for_client(company_name):
         return {}
 
 
-def apply_retention_policy():
-    if not os.path.exists(SNAPSHOT_DIR):
+def apply_retention_policy(target_dir):
+    """Áp dụng retention policy (tối đa MAX_RETENTION_DAYS ngày và MAX_SNAPSHOT_FILES file) cho 1 thư mục client."""
+    if not os.path.exists(target_dir):
         return
     now_ts = time.time()
-    files = sorted(glob.glob(os.path.join(SNAPSHOT_DIR, "qc_cache_*.duckdb")), key=os.path.getmtime)
+    files = sorted(glob.glob(os.path.join(target_dir, "qc_cache_*.duckdb")), key=os.path.getmtime)
     if not files:
         return
 
@@ -128,6 +134,21 @@ def apply_retention_policy():
             os.remove(oldest_fpath)
         except Exception as e:
             print(f"⚠️ Lỗi xóa file {oldest_fpath}: {e}", flush=True)
+
+
+def save_client_snapshot(company_name, df_client, timestamp_str=None):
+    """Lưu snapshot DuckDB riêng cho từng client và áp dụng retention policy cho client đó."""
+    client_snapshot_dir = os.path.join(SNAPSHOT_DIR, company_name)
+    os.makedirs(client_snapshot_dir, exist_ok=True)
+    ts = timestamp_str or datetime.now().strftime("%Y%m%d_%H%M%S")
+    snapshot_path = os.path.join(client_snapshot_dir, f"qc_cache_{ts}.duckdb")
+
+    con = duckdb.connect(snapshot_path)
+    con.execute("CREATE OR REPLACE TABLE qc_accuracy_daily AS SELECT * FROM df_client")
+    con.close()
+
+    apply_retention_policy(client_snapshot_dir)
+    return snapshot_path
 
 
 def execute_query_with_retry(engine, sql_text, company_name, query_key):
@@ -158,11 +179,21 @@ def execute_query_with_retry(engine, sql_text, company_name, query_key):
     return pd.DataFrame()
 
 
-def fetch_all_clients_data():
-    all_dfs = []
+def fetch_all_clients_data(target_clients=None):
     start_all = time.time()
+    clients_to_fetch = clients
 
-    for client in clients:
+    if target_clients:
+        target_set = {c.strip().lower() for c in target_clients if c and c.strip()}
+        clients_to_fetch = [c for c in clients if c["company_name"].strip().lower() in target_set]
+        if not clients_to_fetch:
+            print(f"⚠️ Không tìm thấy client nào khớp với {target_clients} trong {CLIENTS_FILE}.", flush=True)
+            return
+
+    success_count = 0
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    for client in clients_to_fetch:
         company_name = client["company_name"]
         host = client["db_host"]
         port = client.get("db_port", 5432)
@@ -306,17 +337,16 @@ def fetch_all_clients_data():
 
                 if r_zero and c_zero:
                     return 'NO_DATA'
-                elif (pd.isna(rv) or rv <= 0) and (not pd.isna(cv) and cv > 0):
+                elif r_zero and not c_zero:
                     return 'HAS_DATA'
-                elif (not pd.isna(rv) and rv > 0) and (pd.isna(cv) or cv <= 0):
-                    return 'HAS_DATA'
-                elif not pd.isna(rv) and rv > 0 and not pd.isna(cv) and cv > 0:
+                elif not r_zero and c_zero:
+                    return 'CRITICAL'
+                else:
                     ratio = cv / rv
                     if 0.95 <= ratio <= 1.05:
                         return 'GOOD'
                     else:
                         return 'CRITICAL'
-                return 'CRITICAL'
 
             df_unpivoted['qc_status'] = df_unpivoted.apply(calculate_qc_status, axis=1)
 
@@ -326,31 +356,26 @@ def fetch_all_clients_data():
             ]]
 
             final_client_df['seller_name'] = final_client_df['company_seller_used_id'].map(seller_mapping).fillna("")
-            all_dfs.append(final_client_df)
+            snapshot_path = save_client_snapshot(company_name, final_client_df, timestamp_str=timestamp_str)
+            success_count += 1
+            print(f"  💾 Đã lưu snapshot cho [{company_name}]: {snapshot_path}", flush=True)
 
         except Exception as e:
             print(f"❌ Lỗi khi xử lý Client [{company_name}]: {e}", flush=True)
 
-    if not all_dfs:
+    if success_count == 0:
         print("\n⚠️ Không lấy được dữ liệu từ bất kỳ Client nào!", flush=True)
         return
 
-    final_df = pd.concat(all_dfs, ignore_index=True)
-    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
-    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    snapshot_path = os.path.join(SNAPSHOT_DIR, f"qc_cache_{timestamp_str}.duckdb")
-
-    con = duckdb.connect(snapshot_path)
-    con.execute("CREATE OR REPLACE TABLE qc_accuracy_daily AS SELECT * FROM final_df")
-    con.close()
-
-    temp_latest_path = "qc_local_cache_temp.duckdb"
-    shutil.copy2(snapshot_path, temp_latest_path)
-    os.replace(temp_latest_path, LATEST_CACHE_FILE)
-    apply_retention_policy()
-
-    print(f"\n🎉 Hoàn tất sync dữ liệu trong {time.time() - start_all:.2f}s!", flush=True)
+    print(f"\n🎉 Hoàn tất sync dữ liệu ({success_count}/{len(clients_to_fetch)} clients) trong {time.time() - start_all:.2f}s!", flush=True)
 
 
 if __name__ == "__main__":
-    fetch_all_clients_data()
+    parser = argparse.ArgumentParser(description="Fetch QC data and save per-client DuckDB snapshots.")
+    parser.add_argument(
+        "-c", "--client",
+        nargs="+",
+        help="Chỉ định một hoặc nhiều company_name cần fetch (mặc định fetch tất cả clients trong clients.json).",
+    )
+    args = parser.parse_args()
+    fetch_all_clients_data(target_clients=args.client)
