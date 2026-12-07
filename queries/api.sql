@@ -1,14 +1,14 @@
 -- SALES API V4 + V3
 WITH params AS (
-    SELECT 
+    SELECT
         (now() - INTERVAL '30 day')::date AS start_date,
         (now() - INTERVAL '1 day')::date AS end_date,
         :company_name::text AS company
 ),
 country_tz AS (
-    SELECT 
-        used_id, 
-        COALESCE(timezone, 'UTC') AS timezone 
+    SELECT
+        used_id,
+        COALESCE(timezone, 'UTC') AS timezone
     FROM user_management_country
 ),
 base_items AS (
@@ -28,9 +28,9 @@ base_items AS (
         ei.fk_status_used_id,
         ei.package_id,
         ei.fk_order_id,
-        CASE 
-            WHEN ei.source ILIKE 'v3%' THEN 'v3' 
-            ELSE 'v4' 
+        CASE
+            WHEN ei.source ILIKE 'v3%' THEN 'v3'
+            ELSE 'v4'
         END AS version,
         split_part(ei.fk_sku_used_id, '.', 2) AS marketplace,
         p.company || ' - ' || concat_ws(
@@ -85,7 +85,7 @@ api_sales_union AS (
     SELECT
         b.company_seller_used_id AS company_seller_used_id,
         CASE
-            WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL 
+            WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL
                 THEN (b.paid_time AT TIME ZONE b.timezone)::date
             ELSE b.day
         END AS day,
@@ -93,7 +93,7 @@ api_sales_union AS (
         'v4' AS version,
         COUNT(
             DISTINCT CASE
-                WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL 
+                WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL
                     THEN (b.paid_time AT TIME ZONE b.timezone)::date
                 ELSE b.day
             END
@@ -115,7 +115,7 @@ api_sales_union AS (
       AND (
             CASE
                 WHEN b.payment_method IS NULL THEN b.day
-                WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL 
+                WHEN b.payment_method <> 'COD' AND b.paid_time IS NOT NULL
                     THEN (b.paid_time AT TIME ZONE b.timezone)::date
                 ELSE b.day
             END
@@ -174,21 +174,21 @@ api_sales_union AS (
     UNION ALL
     -- 5. SHOPEE - V3 (Simple logic)
     SELECT
-        b.company_seller_used_id AS company_seller_used_id, 
+        b.company_seller_used_id AS company_seller_used_id,
         b.day AS day,
         'item' AS source,
         'v3' AS version,
         COUNT(DISTINCT b.day) AS day_has_data,
         SUM(b.quantity) AS quantity,
         SUM(b.s_paid) AS revenue
-    FROM base_items b 
+    FROM base_items b
     WHERE b.marketplace = 'SHP'
       AND b.version = 'v3'
     GROUP BY 1, 2, 3, 4
     UNION ALL
     -- 6. SHOPEE - V4 (Conditional Revenue Formula)
     SELECT
-        b.company_seller_used_id AS company_seller_used_id, 
+        b.company_seller_used_id AS company_seller_used_id,
         b.day AS day,
         'item' AS source,
         'v4' AS version,
@@ -201,7 +201,7 @@ api_sales_union AS (
                 ELSE COALESCE(b.s_paid, 0)
             END
         ) AS revenue
-    FROM base_items b 
+    FROM base_items b
     WHERE b.marketplace = 'SHP'
       AND b.version = 'v4'
     GROUP BY 1, 2, 3, 4
@@ -222,7 +222,7 @@ api_sales_union AS (
     GROUP BY 1, 2, 3, 4
     UNION ALL
     -- 8. OTHERS (Standard aggregation without version splitting)
-    SELECT 
+    SELECT
         b.company_seller_used_id AS company_seller_used_id,
         b.day AS day,
         'item' AS source,

@@ -6,7 +6,7 @@ DUCKDB_PATH = "snapshots/qc_cache_20261007_141731.duckdb"
 
 
 def clean_num(v):
-    """Chuyển đổi các giá trị số từ Sheet sang float."""
+    """Convert numeric values from Sheet to float."""
     if pd.isna(v) or str(v).strip().lower() in ['-', 'no input', 'none', 'no data', '']:
         return None
     try:
@@ -16,7 +16,7 @@ def clean_num(v):
 
 
 def clean_acc(v):
-    """Chuyển đổi phần trăm accuracy từ Sheet sang dạng float (0.0 - 1.0)."""
+    """Convert accuracy percentage from Sheet to float (0.0 - 1.0)."""
     if pd.isna(v) or str(v).strip().lower() in ['-', 'no input', 'none', 'no data', '']:
         return None
     s = str(v).strip().replace(',', '')
@@ -33,7 +33,7 @@ def clean_acc(v):
 
 
 def derive_flag(collected, raw, accuracy):
-    """Xác định trạng thái flag theo quy chuẩn QC."""
+    """Determine QC flag status according to QC rules."""
     if raw is None:
         return 'NO_BENCHMARK'
     if collected is None:
@@ -44,7 +44,7 @@ def derive_flag(collected, raw, accuracy):
 
 
 def check_num_mismatch(val1, val2, tol=0.001):
-    """Kiểm tra lệch số học giữa 2 giá trị (xử lý an toàn với NaN / None)."""
+    """Check numerical discrepancy between 2 values (handles NaN / None safely)."""
     if pd.isna(val1) and pd.isna(val2):
         return False
     if pd.isna(val1) or pd.isna(val2):
@@ -53,10 +53,10 @@ def check_num_mismatch(val1, val2, tol=0.001):
 
 
 def run_reconciliation():
-    print("⏳ Đang đọc và bóc tách dữ liệu từ Google Sheet...")
+    print("⏳ Reading and parsing data from Google Sheet...")
     df_raw = pd.read_csv(CSV_FILE_PATH, header=None, low_memory=False)
 
-    # 1. Trích xuất đầy đủ 4 chỉ số từ Google Sheet
+    # 1. Extract all 4 metrics from Google Sheet
     records = []
     for row_idx in range(5, len(df_raw)):
         seller_id = df_raw.iloc[row_idx, 0]
@@ -64,15 +64,15 @@ def run_reconciliation():
             continue
         seller_id = str(seller_id).strip()
 
-        # Quét qua 27 ngày (Khối Accuracy: Cols 12..38 | Collected: Cols 40..66 | Raw BP: Cols 68..94)
+        # Scan across 27 days (Accuracy: Cols 12..38 | Collected: Cols 40..66 | Raw BP: Cols 68..94)
         for col_idx in range(12, 39):
             day = df_raw.iloc[4, col_idx]
             if pd.isna(day) or not str(day).strip():
                 continue
 
             val_acc = df_raw.iloc[row_idx, col_idx]
-            val_collected = df_raw.iloc[row_idx, col_idx + 28]  # Offset +28 sang khối Raw API
-            val_raw = df_raw.iloc[row_idx, col_idx + 56]  # Offset +56 sang khối BP Benchmark
+            val_collected = df_raw.iloc[row_idx, col_idx + 28]  # Offset +28 to Raw API block
+            val_raw = df_raw.iloc[row_idx, col_idx + 56]  # Offset +56 to BP Benchmark block
 
             c_val = clean_num(val_collected)
             r_val = clean_num(val_raw)
@@ -90,17 +90,17 @@ def run_reconciliation():
 
     df_sheet = pd.DataFrame(records)
     active_sellers = df_sheet['company_seller_used_id'].unique().tolist()
-    print(f"📊 Tìm thấy {len(active_sellers)} Active Sellers trên Google Sheet với {len(df_sheet):,} bản ghi ngày.")
+    print(f"📊 Found {len(active_sellers)} Active Sellers on Google Sheet with {len(df_sheet):,} daily records.")
 
-    # 2. Truy vấn DuckDB linh hoạt (Đã có cơ chế tự kiểm tra tên cột)
-    print("⏳ Đang kết nối DuckDB và kiểm tra cấu trúc cột thực tế...")
+    # 2. Query DuckDB dynamically (with auto column name inspection)
+    print("⏳ Connecting to DuckDB and inspecting column schema...")
     con = duckdb.connect(DUCKDB_PATH, read_only=True)
 
-    # Tự động đọc danh sách cột thực tế trong bảng DuckDB
+    # Auto-detect actual column list from DuckDB table
     table_info = con.execute("DESCRIBE qc_accuracy_daily").fetchall()
     db_cols = [row[0] for row in table_info]
 
-    # Map tên cột an toàn
+    # Safe column name mapping
     collected_col = "collected_val" if "collected_val" in db_cols else "NULL"
     raw_col = "raw_val" if "raw_val" in db_cols else "NULL"
     acc_col = "accuracy_pct" if "accuracy_pct" in db_cols else ("accuracy" if "accuracy" in db_cols else "NULL")
@@ -122,9 +122,9 @@ def run_reconciliation():
     df_db = con.execute(query, active_sellers).df()
     con.close()
 
-    # Nếu DuckDB không lưu sẵn cột flag, tự động tính toán db_flag trong Python
+    # If DuckDB does not store a flag column, compute db_flag automatically in Python
     if df_db['db_flag'].isna().all():
-        print("ℹ️ DuckDB không chứa cột `flag`, tự động tính toán `db_flag` dựa trên dữ liệu DuckDB...")
+        print("ℹ️ DuckDB does not contain `flag` column; calculating `db_flag` dynamically from DuckDB data...")
         df_db['db_flag'] = df_db.apply(
             lambda r: derive_flag(
                 r['db_collected_val'] if pd.notna(r['db_collected_val']) else None,
@@ -134,10 +134,10 @@ def run_reconciliation():
             axis=1
         )
 
-    print(f"📦 Đã lấy {len(df_db):,} bản ghi từ DuckDB.")
+    print(f"📦 Retrieved {len(df_db):,} records from DuckDB.")
 
-    # 3. Tiến hành đối soát LEFT JOIN
-    print("🔍 Đang tiến hành đối soát 4 chỉ số (Collected, Raw, Accuracy, Flag)...")
+    # 3. Perform LEFT JOIN reconciliation
+    print("🔍 Reconciling 4 metrics (Collected, Raw, Accuracy, Flag)...")
     merged = pd.merge(
         df_sheet,
         df_db,
@@ -146,7 +146,7 @@ def run_reconciliation():
         indicator=True
     )
 
-    # Đánh giá độ lệch cho từng chỉ số
+    # Evaluate discrepancy for each metric
     merged['mismatch_collected'] = merged.apply(
         lambda r: check_num_mismatch(r['sheet_collected_val'], r['db_collected_val']), axis=1)
     merged['mismatch_raw'] = merged.apply(lambda r: check_num_mismatch(r['sheet_raw_val'], r['db_raw_val']), axis=1)
@@ -157,7 +157,7 @@ def run_reconciliation():
         axis=1
     )
 
-    # Phân loại bản ghi lỗi
+    # Categorize discrepancy records
     missing_in_db = merged[merged['_merge'] == 'left_only']
     value_mismatches = merged[
         (merged['_merge'] == 'both') & (
@@ -170,26 +170,26 @@ def run_reconciliation():
 
     total_discrepancies = len(missing_in_db) + len(value_mismatches)
 
-    # 4. Báo cáo kết quả
+    # 4. Report reconciliation results
     print("\n" + "=" * 60)
-    print("📌 KẾT QUẢ ĐỐI SOÁT TOÀN DIỆN (ACTIVE SELLERS: GG SHEET VS DUCKDB)")
+    print("📌 COMPREHENSIVE RECONCILIATION RESULTS (ACTIVE SELLERS: GOOGLE SHEET VS DUCKDB)")
     print("=" * 60)
-    print(f"Tổng bản ghi trên GG Sheet: {len(df_sheet):,}")
-    print(f"✅ Khớp hoàn toàn (cả 4 chỉ số): {len(df_sheet) - total_discrepancies:,}")
-    print(f"⚠️ Thiếu hoàn toàn trong DuckDB: {len(missing_in_db):,} bản ghi")
-    print(f"❌ Lệch chỉ số (Collected / Raw / Accuracy / Flag): {len(value_mismatches):,} bản ghi")
+    print(f"Total records on Google Sheet: {len(df_sheet):,}")
+    print(f"✅ Fully matched (all 4 metrics): {len(df_sheet) - total_discrepancies:,}")
+    print(f"⚠️ Missing in DuckDB: {len(missing_in_db):,} records")
+    print(f"❌ Metric mismatches (Collected / Raw / Accuracy / Flag): {len(value_mismatches):,} records")
 
     if len(value_mismatches) > 0:
-        print("\n🔍 Chi tiết số lượng lệch từng chỉ số:")
-        print(f"  - Lệch Collected Val: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_collected']]):,}")
-        print(f"  - Lệch Raw Benchmark Val: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_raw']]):,}")
-        print(f"  - Lệch Accuracy: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_acc']]):,}")
-        print(f"  - Lệch Flag: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_flag']]):,}")
+        print("\n🔍 Discrepancy breakdown by metric:")
+        print(f"  - Collected Val mismatch: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_collected']]):,}")
+        print(f"  - Raw Benchmark Val mismatch: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_raw']]):,}")
+        print(f"  - Accuracy mismatch: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_acc']]):,}")
+        print(f"  - Flag mismatch: {len(merged[(merged['_merge'] == 'both') & merged['mismatch_flag']]):,}")
 
     if total_discrepancies > 0:
         all_issues = pd.concat([missing_in_db, value_mismatches])
 
-        # Thêm các cột tính toán độ lệch chênh lệch số học để dễ theo dõi
+        # Add numerical delta columns for easy tracking
         all_issues['diff_collected'] = all_issues['sheet_collected_val'].fillna(0) - all_issues[
             'db_collected_val'].fillna(0)
         all_issues['diff_raw'] = all_issues['sheet_raw_val'].fillna(0) - all_issues['db_raw_val'].fillna(0)
@@ -203,9 +203,9 @@ def run_reconciliation():
             'sheet_flag', 'db_flag', '_merge'
         ]
         all_issues[output_cols].to_csv("reconciliation_discrepancies.csv", index=False)
-        print("\n📄 Chi tiết các dòng bị lệch đã được lưu vào file: `reconciliation_discrepancies.csv`")
+        print("\n📄 Detailed discrepancy rows saved to file: `reconciliation_discrepancies.csv`")
     else:
-        print("\n🎉 CHÚC MỪNG! Tất cả 4 chỉ số của Active Sellers trên Google Sheet và DuckDB khớp nhau 100%!")
+        print("\n🎉 SUCCESS! All 4 metrics for Active Sellers on Google Sheet and DuckDB match 100%!")
 
 
 if __name__ == "__main__":

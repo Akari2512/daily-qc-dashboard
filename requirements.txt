@@ -5,6 +5,7 @@ plotly>=5.18.0
 # Data Processing & Local Analytical Database
 pandas>=2.0.0
 duckdb>=0.9.0
+pyarrow>=14.0.0
 openpyxl>=3.1.0
 
 # Database Connectivity & Configuration
@@ -15,4 +16,3 @@ python-dotenv>=1.0.0
 # Google Sheets Integration
 gspread>=6.0.0
 google-auth>=2.0.0
-
