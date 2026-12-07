@@ -8,6 +8,7 @@ __pycache__/
 
 # Environment variables & Secrets
 .env
+google_credentials.json
 
 
 # Local Database & Snapshots
