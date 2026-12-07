@@ -161,14 +161,12 @@ def get_seller_mapping_for_client(company_name):
                 break
 
         mapping = {}
-        prefix_pattern = f"{company_name} - "
-
+        prefix = f"{company_name} - "
         for _, row in df_sellers.iterrows():
             raw_id = str(row[id_col]).strip() if pd.notna(row[id_col]) else ""
             if not raw_id:
                 continue
-            # ✅ Đảm bảo định dạng chuẩn: company - seller_used_id
-            full_id = raw_id if raw_id.startswith(prefix_pattern) else f"{company_name} - {raw_id}"
+            full_id = raw_id if raw_id.startswith(prefix) else f"{prefix}{raw_id}"
             name = str(row[name_col]).strip() if name_col and pd.notna(row[name_col]) else ""
             mapping[full_id] = name
 
@@ -302,6 +300,7 @@ def execute_query_with_retry(engine_or_engines, sql_text, company_name, query_ke
         engines_pool = [engine_or_engines]
     else:
         raise ValueError("❌ Invalid engine_or_engines argument.")
+
     for attempt in range(1, MAX_RETRIES + 1):
         for eng_idx, eng_info in enumerate(engines_pool):
             current_engine = eng_info["engine"]

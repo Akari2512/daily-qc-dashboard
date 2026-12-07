@@ -175,15 +175,15 @@ cp .env.example .env
 Populate the database credentials used for connecting to client PostgreSQL instances (Supports configuring multiple database credentials to distribute sessions and accelerate concurrent queries):
 `env
 # Multi-database credentials (Session Splitting & Concurrency Boost)
-DB_USER_1=yourusername1@adaglobal.com
-DB_PASS_1=yourpassword1
+DB_USER_1=
+DB_PASS_1=
 
-DB_USER_2=yourusername2@adaglobal.com
-DB_PASS_2=yourpassword2
+DB_USER_2=
+DB_PASS_2=
 
 # Legacy single credential fallback:
-# DB_USER=yourusername@adaglobal.com
-# DB_PASS=yourpassword
+# DB_USER=
+# DB_PASS=
 `
 
 ### 2. Client Database Registry (`clients.json`)
@@ -200,8 +200,6 @@ To map seller IDs to human-readable shop names and restrict queries only to acti
 - Header format:
   ```csv
   seller_used_id,seller_name
-  VN.LAZ.1000001001,Official Store VN
-  PH.SHP.238345847,Supermarket PH
   ```
 - If a CSV is missing or empty, `fetch_data.py` falls back to querying all sellers available in the database for that client.
 - ***TBD: will be remove this by-pass using this folder in order to make the config more simple.***
@@ -240,8 +238,8 @@ Launch the containerized Airflow 3.3 stack:
 ```bash
 docker compose up -d
 ```
-- Airflow Web UI: `http://localhost:8080` (Username: `admin`, Password: `admin`)
-- DAG: `dag_qc_data_fetch` runs every 15 minutes (`*/15 * * * *`). It extracts each client concurrently into staging Parquet files, then consolidates them into DuckDB.
+- Airflow Web UI: `http://localhost:8080`
+- DAG: `dag_qc_data_fetch` runs at 2 fixed time slot (`45 3 * * *, 30 7 * * *` UTC) The same with (10:45 and 14:30 GMT+07). It extracts each client concurrently into staging Parquet files, then consolidates them into DuckDB.
 
 
 ### 2. Launching the Streamlit Dashboard
