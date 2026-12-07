@@ -29,7 +29,7 @@ The system connects to multiple PostgreSQL client databases, extracts daily perf
     - [3. Running CSV \& DuckDB Reconciliation](#3-running-csv--duckdb-reconciliation)
   - [Snapshot Retention \& Maintenance](#snapshot-retention--maintenance)
   - [Troubleshooting \& FAQs](#troubleshooting--faqs)
-    - [1. `ValueError: ❌ Thiếu DB_USER hoặc DB_PASS trong file .env!`](#1-valueerror--thiếu-db_user-hoặc-db_pass-trong-file-env)
+    - [1. `ValueError: ❌ Missing DB_USER or DB_PASS in .env file!`](#1-valueerror--missing-db_user-or-db_pass-in-env-file)
     - [2. `⚠️ No snapshot files found! Please run the ETL pipeline first.`](#2-️-no-snapshot-files-found-please-run-the-etl-pipeline-first)
     - [3. PostgreSQL Connection Timeouts](#3-postgresql-connection-timeouts)
     - [4. DuckDB File Lock (`duckdb.IOException: Could not set lock on file`)](#4-duckdb-file-lock-duckdbioexception-could-not-set-lock-on-file)
@@ -167,16 +167,24 @@ pip install -r requirements.txt
 
 ## Configuration
 
-### 1. Environment Variables (`.env`)
-Create a `.env` file from the example template:
-```bash
+### 1. Environment Variables (.env)
+Create a .env file from the example template:
+`ash
 cp .env.example .env
-```
-Populate the database credentials used for connecting to client PostgreSQL instances:
-```env
-DB_USER=   #Credentials's Username database
-DB_PASS=   #Credentials's Password database
-```
+`
+Populate the database credentials used for connecting to client PostgreSQL instances (Supports configuring multiple database credentials to distribute sessions and accelerate concurrent queries):
+`env
+# Multi-database credentials (Session Splitting & Concurrency Boost)
+DB_USER_1=
+DB_PASS_1=
+
+DB_USER_2=
+DB_PASS_2=
+
+# Legacy single credential fallback:
+# DB_USER=
+# DB_PASS=
+`
 
 ### 2. Client Database Registry (`clients.json`)
 Create `clients.json` in the root directory defining the target databases:
@@ -192,8 +200,6 @@ To map seller IDs to human-readable shop names and restrict queries only to acti
 - Header format:
   ```csv
   seller_used_id,seller_name
-  VN.LAZ.1000001001,Official Store VN
-  PH.SHP.238345847,Supermarket PH
   ```
 - If a CSV is missing or empty, `fetch_data.py` falls back to querying all sellers available in the database for that client.
 - ***TBD: will be remove this by-pass using this folder in order to make the config more simple.***
@@ -214,6 +220,27 @@ python fetch_data.py
 4. Saves full dataset into a new DuckDB snapshot (`snapshots/qc_cache_YYYYMMDD_HHMMSS.duckdb`).
 5. Overwrites `qc_local_cache.duckdb` for immediate dashboard display.
 6. Prunes old snapshots based on retention policies.
+
+#### Modular Staging & History Preservation (Per-Client)
+Fetch metrics for an isolated client and save a new timestamped Parquet file without overwriting older history (`snapshots/staging/<company>/<company>_<timestamp>.parquet`):
+```bash
+python fetch_data.py --client <company_name>
+```
+
+#### Consolidate Staging into DuckDB
+Aggregate all available staging Parquet files into a new timestamped DuckDB snapshot and update `qc_local_cache.duckdb`:
+```bash
+python fetch_data.py --consolidate
+```
+
+#### Automated 15-Minute Pipeline via Apache Airflow 3.3 (Docker Compose)
+Launch the containerized Airflow 3.3 stack:
+```bash
+docker compose up -d
+```
+- Airflow Web UI: `http://localhost:8080`
+- DAG: `dag_qc_data_fetch` runs at 2 fixed time slot (`45 3 * * *, 30 7 * * *` UTC) The same with (10:45 and 14:30 GMT+07). It extracts each client concurrently into staging Parquet files, then consolidates them into DuckDB.
+
 
 ### 2. Launching the Streamlit Dashboard
 Start the web interface:
@@ -258,7 +285,7 @@ Snapshots are stored in `snapshots/` using the naming pattern `qc_cache_%Y%m%d_%
 
 ## Troubleshooting & FAQs
 
-### 1. `ValueError: ❌ Thiếu DB_USER hoặc DB_PASS trong file .env!`
+### 1. `ValueError: ❌ Missing DB_USER or DB_PASS in .env file!`
 - **Solution**: Ensure `.env` exists in the project root and defines `DB_USER` and `DB_PASS`.
 
 ### 2. `⚠️ No snapshot files found! Please run the ETL pipeline first.`
