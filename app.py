@@ -399,21 +399,36 @@ filter_container = st.sidebar.container()
 st.sidebar.markdown("---")
 snapshot_container = st.sidebar.container()
 
-available_snapshots = get_available_snapshots()
+companies = get_available_clients()
+
+if not companies:
+    st.error("⚠️ No snapshot files found! Please run the ETL pipeline first.")
+    st.stop()
+
+with filter_container:
+    st.header("🔍 Data Filters")
+    selected_company = st.selectbox("Select Company", companies)
+
+available_snapshots = get_available_snapshots_for_client(selected_company)
 
 if not available_snapshots:
-    st.error("⚠️ No snapshot files found! Please run the ETL pipeline first.")
+    st.error(f"⚠️ No snapshot files found for {selected_company}!")
     st.stop()
 
 with snapshot_container.expander("📷 Audit Sync Snapshot", expanded=False):
     selected_snapshot_label = st.selectbox(
         "Select Snapshot to Audit",
         options=list(available_snapshots.keys()),
-        help="Select a historical snapshot record to audit past data.",
+        key=f"snapshot_select_{selected_company}",
+        help="Select a historical snapshot record for this client to audit past data.",
     )
 
     selected_snapshot_path = available_snapshots[selected_snapshot_label]
-    df, snapshot_time, file_size_mb = load_data_from_snapshot(selected_snapshot_path)
+    df, snapshot_time, file_size_mb = load_data_from_snapshot(
+        selected_snapshot_path,
+        os.path.getmtime(selected_snapshot_path),
+        selected_company,
+    )
 
     if st.button("🔄 Trigger New Sync (fetch_data.py)", use_container_width=True):
         with st.spinner("Executing fetch_data.py to fetch the latest data..."):
@@ -550,17 +565,11 @@ with snapshot_container.expander("🎯 Custom Client Sync (Airflow)", expanded=F
 
 
 with filter_container:
-    st.header("🔍 Data Filters")
-
     if df.empty:
         st.warning("⚠️ Selected snapshot contains no valid data.")
         st.stop()
 
-    companies = sorted(df["company_name"].dropna().unique())
-
     with st.form(key="data_filter_form"):
-        selected_company = st.selectbox("Select Company", companies)
-
         df_company = df[df["company_name"] == selected_company]
         metrics = sorted(df_company["metric_name"].dropna().unique())
         selected_metric = st.selectbox("Select Metric", metrics)
