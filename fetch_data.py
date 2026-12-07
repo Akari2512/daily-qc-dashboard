@@ -126,7 +126,7 @@ def load_clients():
 
 
 def get_seller_mapping_for_client(company_name):
-    """Read active seller mapping file from clients/ directory"""
+    """Read active seller mapping file from clients/ directory and map to company - seller_used_id"""
     if not os.path.exists(CLIENTS_SELLER_DIR):
         return {}
 
@@ -161,12 +161,14 @@ def get_seller_mapping_for_client(company_name):
                 break
 
         mapping = {}
-        prefix = f"{company_name} - "
+        prefix_pattern = f"{company_name} - "
+
         for _, row in df_sellers.iterrows():
             raw_id = str(row[id_col]).strip() if pd.notna(row[id_col]) else ""
             if not raw_id:
                 continue
-            full_id = raw_id if raw_id.startswith(prefix) else f"{prefix}{raw_id}"
+            # ✅ Đảm bảo định dạng chuẩn: company - seller_used_id
+            full_id = raw_id if raw_id.startswith(prefix_pattern) else f"{company_name} - {raw_id}"
             name = str(row[name_col]).strip() if name_col and pd.notna(row[name_col]) else ""
             mapping[full_id] = name
 
@@ -176,12 +178,12 @@ def get_seller_mapping_for_client(company_name):
         return {}
 
 
-def apply_retention_policy():
-    """Apply DuckDB snapshot retention policy (keep maximum 7 days and 10 files)"""
-    if not os.path.exists(SNAPSHOT_DIR):
+def apply_retention_policy(target_dir=SNAPSHOT_DIR):
+    """Apply DuckDB snapshot retention policy (keep maximum MAX_RETENTION_DAYS days and MAX_SNAPSHOT_FILES files)."""
+    if not os.path.exists(target_dir):
         return
     now_ts = time.time()
-    files = sorted(glob.glob(os.path.join(SNAPSHOT_DIR, "qc_cache_*.duckdb")), key=os.path.getmtime)
+    files = sorted(glob.glob(os.path.join(target_dir, "qc_cache_*.duckdb")), key=os.path.getmtime)
     if not files:
         return
 
@@ -222,6 +224,21 @@ def apply_staging_parquet_retention():
                         os.remove(fpath)
                     except Exception as e:
                         print(f"⚠️ Error deleting old staging file {fpath}: {e}", flush=True)
+
+
+def save_client_snapshot(company_name, df_client, timestamp_str=None):
+    """Save a dedicated DuckDB snapshot for a single client and apply retention policy."""
+    client_snapshot_dir = os.path.join(SNAPSHOT_DIR, company_name)
+    os.makedirs(client_snapshot_dir, exist_ok=True)
+    ts = timestamp_str or datetime.now().strftime("%Y%m%d_%H%M%S")
+    snapshot_path = os.path.join(client_snapshot_dir, f"qc_cache_{ts}.duckdb")
+
+    con = duckdb.connect(snapshot_path)
+    con.execute("CREATE OR REPLACE TABLE qc_accuracy_daily AS SELECT * FROM df_client")
+    con.close()
+
+    apply_retention_policy(client_snapshot_dir)
+    return snapshot_path
 
 
 def create_client_engines(client_info, credentials):
@@ -285,7 +302,6 @@ def execute_query_with_retry(engine_or_engines, sql_text, company_name, query_ke
         engines_pool = [engine_or_engines]
     else:
         raise ValueError("❌ Invalid engine_or_engines argument.")
-
     for attempt in range(1, MAX_RETRIES + 1):
         for eng_idx, eng_info in enumerate(engines_pool):
             current_engine = eng_info["engine"]
@@ -555,6 +571,9 @@ def fetch_single_client(company_name, client_info=None, credentials=None, client
         os.replace(temp_staging_file, staging_file)
         print(f"  💾 Saved new staging parquet (historical snapshot): {staging_file} ({len(final_client_df)} rows)", flush=True)
 
+        snapshot_path = save_client_snapshot(company_name, final_client_df, timestamp_str=timestamp_str)
+        print(f"  💾 Saved per-client DuckDB snapshot: {snapshot_path}", flush=True)
+
         return final_client_df
 
     except Exception as e:
@@ -709,9 +728,9 @@ def fetch_all_clients_data(max_client_workers=None, max_query_workers=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="QC Data Ingestion & Ingestion Automation")
     parser.add_argument(
-        "--client",
-        type=str,
-        help="Specify company_name to fetch and save to new staging parquet file (preserves history)"
+        "-c", "--client",
+        nargs="+",
+        help="Specify one or more company_name values to fetch and save (preserves history)"
     )
     parser.add_argument(
         "--consolidate",
@@ -734,7 +753,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.client:
-        fetch_single_client(args.client, max_query_workers=args.query_workers)
+        for target_client in args.client:
+            fetch_single_client(target_client, max_query_workers=args.query_workers)
     elif args.consolidate:
         consolidate_staging_to_snapshot()
     else:
